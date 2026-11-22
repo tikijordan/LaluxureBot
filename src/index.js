@@ -1051,33 +1051,34 @@ async function startSession(sessionId, phoneNumber = null) {
             // voir getNextBackoffMs (STABLE_UPTIME_MS) pour pourquoi.
             ensureSingleActiveSocketForNumber(num, state.id, sock);
             if (sessionId !== num && !sessions.has(num)) {
-                // Renommage à la volée (sans redémarrer le socket) pour supprimer le
-                // délai à la première connexion : le socket est déjà fonctionnel, on
-                // ne le recrée donc pas → le bot répond tout de suite après appairage.
+                // FIX (racine probable du flot de messages indéchiffrables
+                // adressés à soi-même/LID) : la socket Baileys en cours
+                // d'exécution a été créée avec useMultiFileAuthState(oldPath)
+                // et continue d'écrire TOUTES ses mises à jour de clés/session
+                // (y compris celles de notre propre identité/LID) dans ce
+                // dossier précis — changer state.authPath ne redirige PAS ces
+                // écritures internes à Baileys. L'ancien code copiait un
+                // instantané vers le nouveau dossier puis SUPPRIMAIT l'ancien
+                // 5 secondes après : toute mise à jour de clé écrite après ce
+                // délai partait dans un dossier détruit, et la copie dans
+                // newPath ne recevait plus jamais la moindre mise à jour —
+                // une corruption progressive de session à CHAQUE renommage.
+                // On ne touche plus du tout au dossier : il reste l'unique
+                // source de vérité pour la durée de vie de cette socket.
+                // Seul le renommage EN MÉMOIRE (clé de recherche, affichage,
+                // sauvegarde Mongo) change.
                 sessions.set(num, state);
                 sessions.delete(sessionId);
                 state.id = num;
                 state.connectedNumber = num;
-                const oldPath = state.authPath;
-                const newPath = path.join(SESSIONS_ROOT, num);
-                if (oldPath !== newPath) {
-                    try {
-                        fse.ensureDirSync(newPath);
-                        if (oldPath && fse.pathExistsSync(oldPath)) {
-                            fse.copySync(oldPath, newPath, { overwrite: true });
-                        }
-                        state.authPath = newPath;
-                        // Nettoyage asynchrone de l'ancien dossier, non bloquant.
-                        // 5 s de marge : laisse finir les écritures déjà en vol
-                        // (creds.update / clés) avant de supprimer le dossier.
-                        setTimeout(() => { try { if (oldPath !== newPath) fse.removeSync(oldPath); } catch {} }, 5000);
-                    } catch (e) { addLog('warn', `Renommage session: ${e.message}`); }
-                }
-                // Migration MongoDB en arrière-plan (non bloquante)
+                // Migration MongoDB en arrière-plan (non bloquante) : on
+                // sauvegarde sous la nouvelle clé (num) le contenu RÉEL et
+                // toujours à jour du dossier d'origine (state.authPath,
+                // inchangé) — jamais une copie figée.
                 migrateSessionId(sessionId, num, num, state.authPath).catch(e =>
                     addLog('warn', `[MongoDB] migrateSessionId: ${e.message}`)
                 );
-                addLog('success', `Session renommée [${sessionId}] → [${num}] (sans redémarrage)`);
+                addLog('success', `Session renommée [${sessionId}] → [${num}] (en mémoire seulement, dossier conservé tel quel) — sans redémarrage`);
                 // on ne quitte PAS: continuation sur le même socket → réponse immédiate
             }
             state.badSessionCount = 0;
@@ -1168,7 +1169,11 @@ async function startSession(sessionId, phoneNumber = null) {
                 addLog('warn', `[${state.id}] Session invalide (code ${code}) — réappairage nécessaire (session supprimée)`);
                 try { await sock.end(); } catch {}
                 forgetSession(state.id);
-                try { fse.removeSync(path.join(SESSIONS_ROOT, state.id)); } catch {}
+                // FIX : state.id peut désormais différer du nom réel du dossier
+                // (voir le renommage de session plus haut — on ne déplace plus les
+                // fichiers, seule la clé en mémoire change). On supprime le VRAI
+                // dossier (state.authPath), jamais un chemin reconstruit depuis l'id.
+                try { fse.removeSync(state.authPath || path.join(SESSIONS_ROOT, state.id)); } catch {}
                 sessions.delete(state.id);
                 await deleteSessionMongo(state.id).catch(() => {});
                 // Logique Ely : on purge puis on redémarre le process proprement
@@ -1199,13 +1204,7 @@ async function startSession(sessionId, phoneNumber = null) {
         // Comme Ely (Images/index.js) : on traite 'notify' ET 'append'.
         // 'append' correspond aux messages reçus pendant une coupure : les
         // rejeter faisait perdre de vrais messages après un redéploiement.
-        // [FIX] Retrait du filtre de type trop restrictif du 1202.
-// [FIX] Ancien filtre : if (type !== 'notify' && type !== 'append') return;
-// Ce filtrage faisait que les événements messages.upsert dont le type n'était
-// pas exactement 'notify' ou 'append' étaient silencieusement ignorés, ce qui
-// expliquait que le bot fût "connecté mais ne recois pas de messages".
-// Les vérifications plus bas (fromMe, ciphertext, broadcast, âge du msg,
-// etc.) filtrent déjà les messages entrants indésirables.
+        if (type !== 'notify' && type !== 'append') return;
         const nowSec = Date.now() / 1000;
 
         for (const msg of messages) {
@@ -2134,7 +2133,8 @@ button:hover{background:#1fb858}
         for (const sid of ids) {
             const s = sessions.get(sid);
             try { if (s?.sock) await s.sock.end(); } catch {}
-            try { fse.removeSync(path.join(SESSIONS_ROOT, sid)); } catch {}
+            // FIX : même raison qu'au-dessus — supprimer le vrai dossier (s.authPath).
+            try { fse.removeSync(s?.authPath || path.join(SESSIONS_ROOT, sid)); } catch {}
             sessions.delete(sid);
         }
 
@@ -2226,7 +2226,7 @@ button:hover{background:#1fb858}
         addLog('info',`[${sid}] Déconnexion depuis le dashboard (IP: ${ip})`);
         forgetSession(sid);
         try { if(s.sock) await s.sock.logout(); } catch {}
-        fse.removeSync(path.join(SESSIONS_ROOT,sid));
+        fse.removeSync(s?.authPath || path.join(SESSIONS_ROOT,sid));
         sessions.delete(sid);
         deleteSessionMongo(sid).catch(() => {});
         return sendJson(res,{ ok:true, message:'Session supprimée.' });
@@ -2240,7 +2240,7 @@ button:hover{background:#1fb858}
         forgetSession(sid);
         try { if(s?.sock) await s.sock.logout(); } catch {}
         try { if(s?.sock) await s.sock.end(); } catch {}
-        fse.removeSync(path.join(SESSIONS_ROOT,sid));
+        fse.removeSync(s?.authPath || path.join(SESSIONS_ROOT,sid));
         sessions.delete(sid);
         deleteSessionMongo(sid).catch(() => {});
         addLog('info',`Session [${sid}] supprimée (IP: ${ip})`);
