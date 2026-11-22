@@ -214,7 +214,8 @@ import { handleCommand } from './handler.js';
 // ancienne réponse IA a été retirée (le chatbot ne se déclenche plus que via !chatbot).
 import { runChatbotTurn, chatbotKey } from './commands/ai2.js';
 import { trackMessage as trackGroupMsg } from './utils/groupstats.js';
-import { cleanupStaleSessionDocs, saveAllActiveSessions, restoreSessionFromAtlasIfNewer, listSessionsMongo, connectMongo, saveSessionMongo, restoreAllSessions, deleteSessionMongo, deleteAllSessionsMongo, readSessionFiles, migrateSessionId } from './utils/mongostore.js';
+// migrateSessionId n'est plus importée : plus aucun renommage de session (voir plus bas).
+import { cleanupStaleSessionDocs, saveAllActiveSessions, restoreSessionFromAtlasIfNewer, listSessionsMongo, connectMongo, saveSessionMongo, restoreAllSessions, deleteSessionMongo, deleteAllSessionsMongo, readSessionFiles } from './utils/mongostore.js';
 // getBotMode vient de utils/botmode.js, comme dans handler.js : une seule source de vérité
 // pour le mode public/private (avant, index.js le lisait depuis commands/security.js).
 import { isOwnerSender, ensureBotModeFile, canUseBot, getBotMode } from './utils/botmode.js';
@@ -1050,37 +1051,15 @@ async function startSession(sessionId, phoneNumber = null) {
             // FIX : ne plus remettre le backoff à 3s ici inconditionnellement —
             // voir getNextBackoffMs (STABLE_UPTIME_MS) pour pourquoi.
             ensureSingleActiveSocketForNumber(num, state.id, sock);
-            if (sessionId !== num && !sessions.has(num)) {
-                // FIX (racine probable du flot de messages indéchiffrables
-                // adressés à soi-même/LID) : la socket Baileys en cours
-                // d'exécution a été créée avec useMultiFileAuthState(oldPath)
-                // et continue d'écrire TOUTES ses mises à jour de clés/session
-                // (y compris celles de notre propre identité/LID) dans ce
-                // dossier précis — changer state.authPath ne redirige PAS ces
-                // écritures internes à Baileys. L'ancien code copiait un
-                // instantané vers le nouveau dossier puis SUPPRIMAIT l'ancien
-                // 5 secondes après : toute mise à jour de clé écrite après ce
-                // délai partait dans un dossier détruit, et la copie dans
-                // newPath ne recevait plus jamais la moindre mise à jour —
-                // une corruption progressive de session à CHAQUE renommage.
-                // On ne touche plus du tout au dossier : il reste l'unique
-                // source de vérité pour la durée de vie de cette socket.
-                // Seul le renommage EN MÉMOIRE (clé de recherche, affichage,
-                // sauvegarde Mongo) change.
-                sessions.set(num, state);
-                sessions.delete(sessionId);
-                state.id = num;
-                state.connectedNumber = num;
-                // Migration MongoDB en arrière-plan (non bloquante) : on
-                // sauvegarde sous la nouvelle clé (num) le contenu RÉEL et
-                // toujours à jour du dossier d'origine (state.authPath,
-                // inchangé) — jamais une copie figée.
-                migrateSessionId(sessionId, num, num, state.authPath).catch(e =>
-                    addLog('warn', `[MongoDB] migrateSessionId: ${e.message}`)
-                );
-                addLog('success', `Session renommée [${sessionId}] → [${num}] (en mémoire seulement, dossier conservé tel quel) — sans redémarrage`);
-                // on ne quitte PAS: continuation sur le même socket → réponse immédiate
-            }
+            // RETIRÉ (demande explicite) : plus AUCUN renommage, ni sur le
+            // disque, ni en mémoire, ni dans Mongo. L'identifiant de session
+            // (state.id, clé dans la Map sessions, dossier sur le disque) reste
+            // exactement celui attribué à la création, pour toute la durée de
+            // vie de la session — rien n'est déplacé, copié, supprimé ou
+            // renommé pendant ni après la connexion. state.connectedNumber
+            // (déjà renseigné juste au-dessus) reste le seul moyen d'associer
+            // cette session à un numéro WhatsApp, pour l'affichage et la
+            // détection du propriétaire — sans jamais toucher à state.id.
             state.badSessionCount = 0;
             state.badSessionFirstAt = null;
             state.cipherCount = 0; // reset compteur messages illisibles après reconnexion réussie
@@ -1153,31 +1132,30 @@ async function startSession(sessionId, phoneNumber = null) {
                 const prev = n ? activeSocketByNumber.get(n) : null;
                 if (prev?.sock === sock) activeSocketByNumber.delete(n);
             } catch {}
-            // FIX (logique Ely pour la gestion des sessions) : Ely traite
-            // badSession (500) EXACTEMENT comme loggedOut/403 — une session que
-            // WhatsApp refuse n'est pas considérée récupérable par de simples
-            // nouvelles tentatives : on purge et on repart sur un jumelage
-            // neuf. Avant, notre code gardait les identifiants et retentait
-            // jusqu'à 5 fois avant d'abandonner pendant 30 min SANS jamais
-            // purger — ça pouvait laisser une session bloquée très longtemps
-            // sur des identifiants que WhatsApp ne voulait de toute façon plus.
-            // loggedOut (401), forbidden (403) et badSession (500) partagent
-            // maintenant la même purge + redémarrage propre du process.
-            if (code === DisconnectReason.loggedOut
-                || code === DisconnectReason.forbidden
-                || code === DisconnectReason.badSession) {
-                addLog('warn', `[${state.id}] Session invalide (code ${code}) — réappairage nécessaire (session supprimée)`);
+            // REVERT (demande explicite) : badSession (500) et forbidden (403)
+            // NE suppriment PLUS rien. L'alignement sur Ely tenté précédemment
+            // a provoqué exactement le problème signalé : une session par
+            // ailleurs fonctionnelle (messages reçus normalement) s'est fait
+            // supprimer après un simple 500, obligeant à un réappairage complet
+            // depuis le dashboard. Un code 500/403 peut être transitoire — on
+            // retente indéfiniment, identifiants et dossier INTACTS, avec le
+            // délai fixe « classique » (voir plus bas). SEUL loggedOut (401)
+            // reste un signal définitif et déclenche encore la purge : c'est
+            // WhatsApp qui annonce explicitement avoir retiré cet appareil —
+            // retenter avec les mêmes identifiants ne peut jamais fonctionner.
+            if (code === DisconnectReason.badSession || code === DisconnectReason.forbidden) {
+                addLog('warn', `[${state.id}] Déconnexion (code ${code}) — nouvelle tentative, identifiants et session CONSERVÉS`);
+                const delay = getNextBackoffMs();
+                scheduleReconnect(state.id, delay);
+            } else if (code === DisconnectReason.loggedOut) {
+                addLog('warn', `[${state.id}] Session loggedOut (401) — appareil retiré par WhatsApp, réappairage nécessaire (session supprimée)`);
                 try { await sock.end(); } catch {}
                 forgetSession(state.id);
-                // FIX : state.id peut désormais différer du nom réel du dossier
-                // (voir le renommage de session plus haut — on ne déplace plus les
-                // fichiers, seule la clé en mémoire change). On supprime le VRAI
-                // dossier (state.authPath), jamais un chemin reconstruit depuis l'id.
+                // On supprime le VRAI dossier (state.authPath) plutôt qu'un chemin
+                // reconstruit depuis state.id, par sécurité si les deux diffèrent un jour.
                 try { fse.removeSync(state.authPath || path.join(SESSIONS_ROOT, state.id)); } catch {}
                 sessions.delete(state.id);
                 await deleteSessionMongo(state.id).catch(() => {});
-                // Logique Ely : on purge puis on redémarre le process proprement
-                // pour repartir de zéro (nouveau QR / code de jumelage).
                 setTimeout(() => process.exit(0), 3000);
             } else if (code === DisconnectReason.connectionReplaced) {
                 // Logique Ely : la session a été reprise sur un autre appareil
@@ -2132,8 +2110,14 @@ button:hover{background:#1fb858}
         const ids = [...sessions.keys()];
         for (const sid of ids) {
             const s = sessions.get(sid);
+            // FIX (demande explicite : suppression réelle, y compris côté
+            // WhatsApp) : sock.end() ferme seulement la connexion locale —
+            // l'appareil reste listé dans « Appareils connectés » sur le
+            // téléphone, bien après que le bot a tout effacé de son côté.
+            // sock.logout() envoie la vraie demande de déliaison à WhatsApp,
+            // comme le font déjà les suppressions individuelles plus bas.
+            try { if (s?.sock) await s.sock.logout(); } catch {}
             try { if (s?.sock) await s.sock.end(); } catch {}
-            // FIX : même raison qu'au-dessus — supprimer le vrai dossier (s.authPath).
             try { fse.removeSync(s?.authPath || path.join(SESSIONS_ROOT, sid)); } catch {}
             sessions.delete(sid);
         }
