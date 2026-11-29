@@ -151,7 +151,10 @@ const mediaCommands = {
 
       } catch (e) {
         console.error('[VO] Erreur extraction:', e.message);
-        await sock.sendMessage(sendTo, { text: '❌ Échec : le média a peut-être expiré.' });
+        // FIX (demande explicite) : on affiche la VRAIE erreur au lieu de
+        // toujours deviner « média expiré », pour pouvoir diagnostiquer sans
+        // devoir aller chercher dans les logs serveur.
+        await sock.sendMessage(sendTo, { text: `❌ Échec de l'extraction : ${e.message}` });
       }
     },
   },

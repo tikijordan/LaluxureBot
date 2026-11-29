@@ -91,14 +91,12 @@ const SESSIONS_ROOT = process.env.SESSIONS_DIR
     : path.join(__dirname, '../data/sessions');
 const DATA_ROOT     = path.join(__dirname, '../data');
 const DASH_DIR      = path.join(__dirname, '../dashboard');
+// FIX (demande explicite) : un seul préfixe, celui du .env — plus de liste
+// de préfixes alternatifs acceptés en silence (!, ., /, #, ♧...).
 const PREFIX        = process.env.PREFIX || '!';
-// Préfixes alternatifs acceptés : évite que le bot ignore silencieusement les
-// commandes quand PREFIX n'est pas défini côté Render (ou tapé différemment).
-const PREFIXES      = [...new Set([PREFIX, '!', '.', '/', '#', '♧'])];
 function detectCmdPrefix(text) {
     if (typeof text !== 'string') return null;
-    for (const p of PREFIXES) if (text.startsWith(p)) return p;
-    return null;
+    return text.startsWith(PREFIX) ? PREFIX : null;
 }
 const PORT          = parseInt(process.env.PORT || '3000');
 const BIND_HOST     = process.env.BIND_HOST || '0.0.0.0';
@@ -164,6 +162,29 @@ setInterval(() => {
 // message dans le DM personnel, en rafale. L'envoi rapide et répété de
 // plusieurs messages à la suite semble aussi être ce qui les rend
 // indéchiffrables (« En attente de ce message... ») côté WhatsApp.
+// FIX (messages cassés quand plusieurs réponses IA partent vers le MÊME chat
+// en même temps — ex. !chatbot + !ia + un message libre envoyés coup sur
+// coup) : chaque appel IA est asynchrone (attente de Gemini), donc plusieurs
+// réponses pour le même destinataire peuvent finir par s'envoyer en
+// parallèle. Le chiffrement Signal est un ratchet SÉQUENTIEL par
+// destinataire : deux envois concurrents vers le même JID peuvent
+// désynchroniser ce compteur et rendre indéchiffrable un ou plusieurs des
+// messages concernés — exactement le symptôme observé (la confirmation
+// instantanée de !chatbot arrive bien, les 3 réponses IA qui se chevauchent
+// arrivent cassées). On sérialise donc tous les envois PAR DESTINATAIRE :
+// un seul en vol à la fois pour un même JID, sans bloquer les envois vers
+// d'autres destinataires.
+const sendQueueByJid = new Map(); // jid → Promise (dernier envoi en file pour ce JID)
+function queueSend(jid, task) {
+    const prev = sendQueueByJid.get(jid) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    sendQueueByJid.set(jid, next);
+    next.finally(() => {
+        if (sendQueueByJid.get(jid) === next) sendQueueByJid.delete(jid);
+    });
+    return next;
+}
+
 // FIX (voir resendDeletedMessage) : force un nouveau jeu de clés Signal pour
 // un JID avant de lui envoyer un message automatisé, avec un simple throttle
 // (5 min) pour ne pas solliciter WhatsApp à chaque envoi.
@@ -180,6 +201,24 @@ async function ensureFreshSession(sock, jid) {
 }
 
 const processedRevokeIds = new Map(); // key.id du message supprimé → timestamp
+
+// FIX (le bot envoie des messages de bienvenue/au revoir en double, tout
+// seul) : group-participants.update n'a AUCUNE déduplication, contrairement
+// à messages.upsert (qui en a une depuis qu'on a découvert exactement ce
+// problème pour les commandes rejouées après coupure). Si WhatsApp rejoue
+// cet événement (reconnexion, resynchronisation), le bot renvoie le message
+// de bienvenue/au revoir et relance le captcha pour des membres déjà
+// traités depuis longtemps — sans qu'aucun message de l'utilisateur ne soit
+// en cause. Clé = groupe + membre + action (pas d'identifiant unique propre
+// à cet événement, donc une fenêtre de temps fait office de protection).
+const processedParticipantEvents = new Map(); // "groupe|jid|action" → timestamp
+const PARTICIPANT_EVENT_TTL = 10 * 60 * 1000; // 10 min
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, ts] of processedParticipantEvents) {
+        if (now - ts > PARTICIPANT_EVENT_TTL) processedParticipantEvents.delete(k);
+    }
+}, 60 * 1000);
 setInterval(() => {
     const now = Date.now();
     for (const [id, ts] of processedRevokeIds) {
@@ -190,15 +229,10 @@ if (typeof global.gc === 'function') {
     setInterval(() => { try { global.gc(); } catch {} }, 5 * 60 * 1000);
 }
 
-// Logique Ely : ping anti-veille. Sur Render (et plateformes similaires),
-// un service sans trafic HTTP entrant pendant un moment peut être mis en
-// veille ou voir ses ressources réduites, ce qui déstabilise les connexions
-// WebSocket en cours (dont celle vers WhatsApp). On s'auto-ping toutes les
-// 45s via notre propre endpoint /api/health pour maintenir le service actif.
-setInterval(() => {
-    const url = process.env.RENDER_EXTERNAL_URL || process.env.RENDER_URL;
-    if (url) axios.get(`${url}/api/health`).catch(() => {});
-}, 45 * 1000);
+// RETIRÉ : ce ping faisait doublon avec le mécanisme [SelfPing] déjà présent
+// plus bas dans ce fichier (toutes les 4 min, repli Render/Railway/local plus
+// complet). Deux pings séparés vers deux endpoints différents n'apportaient
+// rien de plus et compliquaient le diagnostic.
 
 const NOISE = ['Bad MAC','Session error','Failed to decrypt','libsignal',
     'MessageCounterError','Closing open session','Closing session:',
@@ -331,7 +365,16 @@ const IQ_CHECK_TIMEOUT_MS    = 20 * 1000;
 // Sans ce cache, getMessage() renvoie undefined et WhatsApp ne peut pas récupérer un
 // message : certains échanges restent indéchiffrables et le bot devient muet sur ce chat.
 const recentMessages = new Map();
-const RECENT_MESSAGES_MAX = 2000;
+// FIX (placeholders « En attente de ce message ») : ce cache alimente
+// getMessage(), la seule source que WhatsApp a pour resynchroniser un
+// message déjà vu. 2000 peut s'épuiser trop vite avec beaucoup de groupes
+// actifs — mais le service tourne avec seulement 400 Mo de heap autorisés
+// (NODE_OPTIONS=--max-old-space-size=400) sur un conteneur à 512 Mo total
+// (voir les crashes "JavaScript heap out of memory", code 139, dans les
+// logs Render) : une limite trop haute (on l'avait montée à 10000)
+// aggrave directement ce risque. 3000 est un compromis plus prudent tant
+// que la mémoire disponible reste aussi serrée.
+const RECENT_MESSAGES_MAX = 3000;
 // IDs des messages envoyés par le bot : WhatsApp nous les renvoie en écho
 // (fromMe=true). On les ignore pour ne jamais les traiter comme des reçus.
 const sentMessageIds = new Map();
@@ -588,7 +631,16 @@ async function startSession(sessionId, phoneNumber = null) {
         // Timeout fini (et non 0) : une requête sans réponse ne doit jamais bloquer
         // indéfiniment la file de déchiffrement (symptôme « connecté mais muet »).
         connectTimeoutMs: 60000, defaultQueryTimeoutMs: WA_QUERY_TIMEOUT_MS,
-        retryRequestDelayMs: 2000, maxMsgRetryCount: WA_MAX_MSG_RETRY, keepAliveIntervalMs: 30000,
+        // FIX (déconnexions 408 très régulières, toutes les ~80s) : un ping
+        // toutes les 30s laisse 2-3 cycles sans trafic entre deux pings — si
+        // un proxy/pare-feu entre le serveur et WhatsApp coupe les connexions
+        // inactives après un délai plus court que ça (fréquent sur certains
+        // hébergeurs), la coupure n'est détectée qu'au prochain ping, laissant
+        // la session « morte » un moment avant le 408. Un ping plus fréquent
+        // (10s) réduit la fenêtre d'inactivité et le délai de détection —
+        // mitigation, pas une garantie si la plateforme impose une durée
+        // maximale de connexion WebSocket quoi qu'il arrive.
+        retryRequestDelayMs: 2000, maxMsgRetryCount: WA_MAX_MSG_RETRY, keepAliveIntervalMs: 10000,
         cachedGroupMetadata: async (jid) => groupMetaCache.get(jid),
         // Indispensable aux retry receipts : on doit pouvoir renvoyer un message déjà
         // envoyé/reçu quand WhatsApp le demande (sondages + messages non déchiffrés).
@@ -603,15 +655,18 @@ async function startSession(sessionId, phoneNumber = null) {
     if (!sock.__sendMessageWrapped) {
         const _origSendMessage = sock.sendMessage.bind(sock);
         sock.sendMessage = async (jid, content, options) => {
-            // FIX (demande explicite : partout, pas seulement anti-delete/vue
-            // unique) : avant TOUT envoi — commandes, automatisations, tout —
-            // on s'assure que la session de chiffrement Signal avec ce
-            // destinataire est fraîche. Un placeholder « En attente de ce
-            // message » qui ne se résout jamais vient d'une session cassée
-            // avec cet appareil précis ; ça peut toucher N'IMPORTE QUEL
-            // destinataire, pas seulement le DM perso. Throttlé à 5 min par
-            // JID (voir ensureFreshSession) pour ne pas ralentir chaque envoi.
-            if (jid) await ensureFreshSession(sock, jid);
+            // REVERT (preuve que ça causait le problème qu'on voulait éviter) :
+            // forcer systématiquement un NOUVEAU jeu de clés (assertSessions)
+            // avant CHAQUE premier envoi après 5 min d'inactivité, vers
+            // N'IMPORTE QUEL destinataire, détruit une session qui fonctionnait
+            // peut-être très bien — pour la remplacer par une nouvelle qui doit
+            // se re-synchroniser avec l'appareil du destinataire, ce qui peut
+            // elle-même échouer et produire EXACTEMENT le symptôme qu'on
+            // voulait soigner. On revient à un usage ciblé : seulement pour
+            // les automatisations où on a la PREUVE d'un problème récurrent
+            // (anti-delete et interception vue unique vers le DM perso), pas
+            // pour chaque commande normale vers un contact qui n'a jamais rien
+            // montré d'anormal.
             // Une citation ne peut référencer qu'un message du MÊME chat. Quand
             // une commande tapée dans un autre DM/groupe est redirigée vers ton
             // chat perso, le « quoted » vient d'une autre conversation :
@@ -668,7 +723,12 @@ async function startSession(sessionId, phoneNumber = null) {
             sock.__sentJids.add(jid);
             let result;
             try {
-                result = await _origSendMessage(jid, content, options);
+                // FIX : un seul envoi en vol à la fois par destinataire (voir
+                // sendQueueByJid plus haut) — évite la corruption de session
+                // Signal par chevauchement d'envois concurrents vers le même JID.
+                result = jid
+                    ? await queueSend(jid, () => _origSendMessage(jid, content, options))
+                    : await _origSendMessage(jid, content, options);
             } finally {
                 const dt = Date.now() - t0;
                 if (dt > 3000) addLog('warn', `[${sessionId}] envoi lent ${(dt/1000).toFixed(1)}s vers ${jid?.endsWith('@g.us') ? 'groupe' : 'privé'} (1er envoi vers ce chat: ${firstToJid})`);
@@ -754,9 +814,10 @@ async function startSession(sessionId, phoneNumber = null) {
     async function resendDeletedMessage(sock, chat, origMsg, deleterJid, ownerNumber) {
         // Le message est renvoyé dans la conversation personnelle du propriétaire
         const to = `${ownerNumber}@s.whatsapp.net`;
-        // Le rafraîchissement de session (ensureFreshSession) est maintenant
-        // appliqué pour TOUS les envois dans le wrapper sock.sendMessage
-        // ci-dessus — plus besoin de l'appeler spécifiquement ici.
+        // Rafraîchissement ciblé : seulement ici (anti-delete vers le DM
+        // perso), où une session cassée qui ne se résout JAMAIS a déjà été
+        // observée à plusieurs reprises — pas sur chaque envoi de commande.
+        await ensureFreshSession(sock, to);
         // FIX : ne déballait qu'UN SEUL niveau d'ephemeralMessage (comme l'ancien
         // bug de viewonce.js). Un message supprimé doublement enveloppé
         // (éphémère + autre conteneur) ne trouvait ni texte ni média → `raw`
@@ -787,6 +848,7 @@ async function startSession(sessionId, phoneNumber = null) {
         const kind = mediaType.replace('Message', '');
         const caption = `${header}${raw[mediaType].caption ? `\n\n${raw[mediaType].caption}` : ''}`;
         let buffer;
+        let downloadError = null;
         try {
             const stream = await downloadContentFromMessage(raw[mediaType], kind);
             const chunks = [];
@@ -794,14 +856,16 @@ async function startSession(sessionId, phoneNumber = null) {
             buffer = Buffer.concat(chunks);
         } catch (e) {
             buffer = Buffer.alloc(0);
+            downloadError = e.message; // FIX : on garde la vraie erreur au lieu de la jeter
         }
-        // FIX : le média d'un message déjà supprimé est souvent invalidé côté
+        // Le média d'un message déjà supprimé est souvent invalidé côté
         // WhatsApp (clé/CDN expirée) — le téléchargement réussit parfois tout
         // en renvoyant 0 octet, ce qui produisait une bulle image/vidéo
-        // cassée dans le DM perso. On prévient désormais avec un message
-        // texte plutôt que d'envoyer un média vide.
+        // cassée dans le DM perso. On prévient avec un message texte plutôt
+        // que d'envoyer un média vide, en montrant la vraie cause si on l'a.
         if (!buffer.length) {
-            await sock.sendMessage(to, { text: `${header}\n\n⚠️ Média supprimé — impossible de le récupérer (déjà expiré côté WhatsApp).` });
+            const reason = downloadError ? `(${downloadError})` : '(déjà expiré côté WhatsApp)';
+            await sock.sendMessage(to, { text: `${header}\n\n⚠️ Média supprimé — impossible de le récupérer ${reason}.` });
             return;
         }
         if (kind === 'image') await sock.sendMessage(to, { image: buffer, caption });
@@ -890,7 +954,7 @@ async function startSession(sessionId, phoneNumber = null) {
                     console.error('[VO réaction] Erreur extraction:', e.message);
                     try {
                         await sock.sendMessage(`${OWNER}@s.whatsapp.net`, {
-                            text: `❌ Échec de l'extraction par réaction (média peut-être expiré).\nDe: @${cached.senderNumber}`,
+                            text: `❌ Échec de l'extraction par réaction : ${e.message}\nDe: @${cached.senderNumber}`,
                         });
                     } catch {}
                 }
@@ -917,6 +981,9 @@ async function startSession(sessionId, phoneNumber = null) {
             const groupName = meta?.subject || '';
             if (action === 'add') {
                 for (const jid of participants) {
+                    const pKey = `${from}|${jid}|add`;
+                    if (processedParticipantEvents.has(pKey)) continue;
+                    processedParticipantEvents.set(pKey, Date.now());
                     const number = jid.split('@')[0];
                     const name = number;
                     if (global.antifakeGroups.has(from)) {
@@ -974,6 +1041,9 @@ async function startSession(sessionId, phoneNumber = null) {
                 }
             } else if (action === 'remove') {
                 for (const jid of participants) {
+                    const pKey = `${from}|${jid}|remove`;
+                    if (processedParticipantEvents.has(pKey)) continue;
+                    processedParticipantEvents.set(pKey, Date.now());
                     const number = jid.split('@')[0];
                     try {
                         const config = getWelcomeConfig(from);
@@ -1421,6 +1491,40 @@ async function startSession(sessionId, phoneNumber = null) {
                 // Rediriger un DM vers un autre JID (PN vs @lid, self-chat)
                 // provoquait les messages « En attente de ce message… ».
                 const replyTo = from;
+                // ── Déclencheur SANS préfixe : "vo" / "jolie" (propriétaire
+                // uniquement) ── Répondre juste "vo" ou "jolie" (sans le
+                // préfixe de commande) à un message à vue unique l'extrait et
+                // l'envoie TOUJOURS dans le DM personnel du propriétaire —
+                // même logique et même destination que le déclencheur par
+                // réaction (notifyOwnerViewOnce), juste activé par texte cité
+                // au lieu d'une réaction emoji. Fonctionne en DM comme en groupe.
+                if (isOwner && !isCmd && ['vo', 'jolie'].includes(body.trim().toLowerCase())) {
+                    const quotedVO = (unwrapped?.[ct]?.contextInfo || {}).quotedMessage;
+                    if (quotedVO) {
+                        (async () => {
+                            try {
+                                const inner = extractViewOnceInner(quotedVO) || quotedVO;
+                                const vct = getContentType(inner);
+                                if (!vct || !/^(image|video|audio)Message$/.test(vct)) {
+                                    await sock.sendMessage(`${OWNER}@s.whatsapp.net`, { text: '❌ Le message cité ne contient pas de média à vue unique valide.' });
+                                    return;
+                                }
+                                const { buffer, kind, obj } = await downloadViewOnceBuffer(inner);
+                                const { filename } = persistViewOnce(OWNER, senderNumber, kind, buffer);
+                                await notifyOwnerViewOnce(sock, OWNER, { buffer, kind, obj }, {
+                                    senderNumber, senderJid, isGroup, from, rawJid,
+                                }, { filename });
+                                addLog('info', `[${state.id}] VO récupérée via déclencheur texte « ${body.trim()} » (sans préfixe)`);
+                            } catch (e) {
+                                addLog('error', `[${state.id}] VO texte (${body.trim()}): ${e.message}`);
+                                try {
+                                    await sock.sendMessage(`${OWNER}@s.whatsapp.net`, { text: `❌ Échec de l'extraction : ${e.message}` });
+                                } catch {}
+                            }
+                        })();
+                        continue;
+                    }
+                }
                 // ── Mode conversation libre (!chatbot) ─────────────────
                 // Une fois activé par !chatbot, les messages SANS préfixe de
                 // cet utilisateur partent directement à l'IA (le commentaire
@@ -1718,12 +1822,26 @@ async function checkSessionHealthInner(id, state) {
     const iqAlive = wsAlive ? await iqLivenessCheck(state.sock, state.connectedNumber) : false;
     if (!sessions.has(id) || state.connection !== 'open' || !state.sock) return;
 
-    // Un socket qui ne répond plus est relancé immédiatement. S'il répond encore,
-    // on temporise (le simple silence peut être normal la nuit).
+    // FIX (redémarrage forcé toutes les ~31 min même avec ws=ok, iq=ok) : la
+    // condition ne protégeait un socket sain que s'il était DÉJÀ dans une
+    // fenêtre de cooldown active. Au tout premier passage d'une période
+    // calme (aucun cooldown encore enregistré), cooldownActive valait false
+    // même avec wsAlive && iqAlive tous les deux vrais — donc le code
+    // continuait et redémarrait quand même un socket parfaitement sain.
+    // Comme chaque redémarrage réinitialise le compteur de silence, ça
+    // recommençait pile toutes les ~30-31 minutes, à l'infini — des
+    // redémarrages inutiles et répétés qui ont fini par ressembler à un
+    // comportement suspect pour WhatsApp (déconnexion 401 observée ensuite).
+    // Un socket qui répond (ws+iq) n'est JAMAIS redémarré, point final — 30
+    // min sans message de chat est parfaitement normal (nuit, groupe calme).
+    if (wsAlive && iqAlive) return;
+
+    // À partir d'ici, le socket ne répond VRAIMENT plus plus (ws ou iq muet) :
+    // on relance, avec un cooldown qui s'allonge si ça se reproduit trop vite.
     const now = Date.now();
     const cooldown = state.stallCooldownMs || 0;
     const cooldownActive = state.lastStallRestartAt && now - state.lastStallRestartAt < cooldown;
-    if (wsAlive && iqAlive && cooldownActive) return;
+    if (cooldownActive) return;
 
     state.lastStallRestartAt = now;
     state.stallCooldownMs = Math.min(cooldown ? cooldown * 2 : STALL_RESTART_FIRST_MS, STALL_RESTART_MAX_MS);
