@@ -5,7 +5,6 @@
  */
 
 import { spawn, exec } from 'child_process';
-import net from 'net';
 import path from 'path';
 import fs from 'fs';
 import util from 'util';
@@ -44,22 +43,6 @@ function resolveYtdlpBin() {
     return 'yt-dlp';
 }
 const YTDLP_BIN = resolveYtdlpBin();
-
-const TOR_COOKIE_PATHS = [
-    process.env.TOR_CONTROL_COOKIE,
-    '/tmp/tor_auth_cookie',
-    '/run/tor/control.authcookie',
-    '/var/run/tor/control.authcookie',
-].filter(Boolean);
-
-function isTorEnabled() {
-    return ['1', 'true', 'yes'].includes((process.env.TOR_PROXY || '').toLowerCase());
-}
-
-function isTorRotationEnabled() {
-    const raw = (process.env.TOR_ROTATE_ON_BLOCK ?? '1').toString().toLowerCase();
-    return ['1', 'true', 'yes'].includes(raw);
-}
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -162,57 +145,6 @@ function validatePlayInput(text) {
     return { ok: true, text: input };
 }
 
-function readTorAuthCookieHex() {
-    for (const p of TOR_COOKIE_PATHS) {
-        try {
-            if (fs.existsSync(p)) return fs.readFileSync(p).toString('hex');
-        } catch {}
-    }
-    return null;
-}
-
-async function sendTorControl(command) {
-    const host = process.env.TOR_CONTROL_HOST || '127.0.0.1';
-    const port = parseInt(process.env.TOR_CONTROL_PORT || '9051', 10);
-    const password = process.env.TOR_CONTROL_PASSWORD || '';
-    const cookieHex = readTorAuthCookieHex();
-
-    return new Promise((resolve, reject) => {
-        const socket = net.createConnection({ host, port }, () => {
-            const authCmd = password
-                ? `AUTHENTICATE "${password}"`
-                : cookieHex
-                    ? `AUTHENTICATE ${cookieHex}`
-                    : 'AUTHENTICATE ""';
-            socket.write(`${authCmd}\r\n${command}\r\nQUIT\r\n`);
-        });
-
-        // Timeout : évite que la Promise reste en suspens si le port est inaccessible
-        socket.setTimeout(5000, () => {
-            socket.destroy();
-            reject(new Error('Tor control port timeout (5s)'));
-        });
-
-        let buffer = '';
-        socket.on('data', (data) => { buffer += data.toString(); });
-        socket.on('error', reject);
-        socket.on('end', () => {
-            if (buffer.includes('250 OK')) return resolve(buffer);
-            reject(new Error(buffer.trim() || 'Tor control error'));
-        });
-    });
-}
-
-async function rotateTorIdentity() {
-    try {
-        await sendTorControl('SIGNAL NEWNYM');
-        return true;
-    } catch (e) {
-        console.warn('[Tor] Rotation IP impossible:', e.message);
-        return false;
-    }
-}
-
 function cleanup(filePath) {
     try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
 }
@@ -243,48 +175,23 @@ function execYtdlp(args, url) {
     });
 }
 
-/** Teste si un proxy écoute réellement (Tor n'est pas toujours lancé). */
-function probeTcp(host, port, timeoutMs = 900) {
-    return new Promise((resolve) => {
-        let done = false;
-        const finish = (ok) => {
-            if (done) return;
-            done = true;
-            try { socket.destroy(); } catch {}
-            resolve(ok);
-        };
-        const socket = net.createConnection({ host, port });
-        socket.setTimeout(timeoutMs, () => finish(false));
-        socket.once('connect', () => finish(true));
-        socket.once('error', () => finish(false));
-    });
-}
-
-let _torProbe = { at: 0, ok: false };
-let _torWarned = false;
-
-async function resolveProxyUrl() {
-    // 1. Proxy explicitement configuré : prioritaire.
+/**
+ * FIX (demande explicite — Tor retiré) : le proxy n'est plus QUE celui que
+ * tu configures explicitement (YTDLP_PROXY / PROXY_URL). Avant, TOR_PROXY=1
+ * déclenchait tout un mécanisme de sonde + rotation d'IP via Tor, qui
+ * consommait de la RAM en continu sur un conteneur déjà à la limite (voir
+ * les crashes "JavaScript heap out of memory" dans les logs Render). On
+ * garde yt-dlp seul, avec cookies/proxy explicite comme seule option — pas
+ * de dépendance à un service Tor local.
+ */
+function resolveProxyUrl() {
     const explicit = process.env.YTDLP_PROXY || process.env.PROXY_URL;
-    if (explicit) {
-        try {
-            const parsed = new URL(explicit);
-            if (parsed.port && /^\d+$/.test(parsed.port)) return explicit;
-        } catch {}
-        return '';
-    }
-    // 2. Tor : ne l'utiliser que s'il écoute vraiment. Avant, TOR_PROXY=1
-    //    ajoutait --proxy socks5h://127.0.0.1:9050 même quand Tor n'était pas
-    //    lancé → tous les téléchargements échouaient (Render & co).
-    if (!isTorEnabled()) return '';
-    if (Date.now() - _torProbe.at > 60_000) {
-        _torProbe = { at: Date.now(), ok: await probeTcp('127.0.0.1', 9050) };
-        if (!_torProbe.ok && !_torWarned) {
-            _torWarned = true;
-            console.warn('[yt-dlp] TOR_PROXY est activé mais aucun proxy Tor sur 127.0.0.1:9050 — téléchargement direct (sans proxy).');
-        }
-    }
-    return _torProbe.ok ? 'socks5h://127.0.0.1:9050' : '';
+    if (!explicit) return '';
+    try {
+        const parsed = new URL(explicit);
+        if (parsed.port && /^\d+$/.test(parsed.port)) return explicit;
+    } catch {}
+    return '';
 }
 
 function buildYtdlpArgs({ filePath, isAudio, isYoutube, isTiktok, ytClient, videoFormat, tiktokImpersonate, tiktokApp, proxyUrl }) {
@@ -417,8 +324,10 @@ function mapYtdlpError(stderr, isTiktok, isYoutube) {
     if (lower.includes('sign in to confirm') || lower.includes('unusual traffic')) {
         return '🔐 YouTube demande une vérification. Ajoute YT_COOKIES_FILE ou réessaie plus tard.';
     }
+    // FIX (Tor retiré) : ce message renvoyait vers TOR_PROXY=1, qui n'existe
+    // plus. On oriente désormais vers des cookies TikTok (cookies.txt).
     if (isTiktok && (lower.includes('blocked') || lower.includes('ip address'))) {
-        return '⚠️ TikTok bloque cette IP. Réessaie ou active TOR_PROXY=1.';
+        return '⚠️ TikTok bloque cette IP. Réessaie plus tard, ou ajoute un fichier cookies.txt à la racine du projet.';
     }
     if (lower.includes('video unavailable') || lower.includes('not available') || lower.includes('private')) {
         return '❌ Vidéo indisponible ou privée.';
@@ -441,7 +350,7 @@ async function runYtdlp(url, isAudio, filePath) {
     const isYoutube = /youtube\.com|youtu\.be/i.test(url);
     const isTiktok = /tiktok\.com/i.test(url);
 
-    const proxyUrl = await resolveProxyUrl();
+    const proxyUrl = resolveProxyUrl();
     if ((process.env.YTDLP_PROXY || process.env.PROXY_URL) && !proxyUrl) {
         throw new Error('⚠️ Proxy invalide. Format: http://user:pass@host:8080');
     }

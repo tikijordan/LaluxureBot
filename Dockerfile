@@ -1,11 +1,14 @@
 FROM node:20-slim
 
 # Dépendances système
+# FIX (demande explicite) : Tor retiré — consommait de la RAM en continu sur
+# un conteneur déjà à la limite (crashes "JavaScript heap out of memory"
+# répétés, voir les logs Render). yt-dlp + cookies suffisent pour les
+# téléchargements (voir downloads.js, qui n'a plus aucune dépendance à Tor).
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     wget \
     ca-certificates \
-    tor \
     python3 \
     python3-pip \
     python3-dev \
@@ -25,11 +28,6 @@ RUN pip3 install --break-system-packages --upgrade \
 RUN mkdir -p /root/.config/yt-dlp && \
     printf -- "--js-runtimes node\n--extractor-args youtube:player_client=ios,android\n--no-check-certificates\n" \
     > /root/.config/yt-dlp/config
-
-# Configurer Tor (SOCKS + ControlPort pour rotation IP)
-RUN mkdir -p /etc/tor && \
-    printf -- "SocksPort 9050\nControlPort 9051\nCookieAuthentication 1\nCookieAuthFile /tmp/tor_auth_cookie\nLog notice file /tmp/tor_log\n" \
-    > /etc/tor/torrc
 
 WORKDIR /app
 

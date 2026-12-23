@@ -6,6 +6,25 @@ const msgCache = new Set();
 const chatSessions = new Map();
 const CHATBOT_TIMEOUT = 30 * 60 * 1000;
 
+// FIX (fuite mémoire confirmée dans les logs Render — crashes "JavaScript
+// heap out of memory" de plus en plus fréquents) : chatSessions et
+// global.activeChatbotSessions n'étaient JAMAIS nettoyés automatiquement —
+// seul un "!chatbot off/reset" explicite retirait une entrée. Chaque
+// combinaison (chat, utilisateur) qui utilise un jour le chatbot restait
+// donc en mémoire pour toujours, avec son historique de conversation.
+// Nettoyage toutes les 15 min : une session inactive depuis plus de
+// 2×CHATBOT_TIMEOUT (1h) est entièrement retirée des deux structures.
+setInterval(() => {
+    const now = Date.now();
+    const maxIdle = CHATBOT_TIMEOUT * 2;
+    for (const [key, session] of chatSessions) {
+        if (now - (session.lastActivity || 0) > maxIdle) {
+            chatSessions.delete(key);
+            global.activeChatbotSessions?.delete(key);
+        }
+    }
+}, 15 * 60 * 1000).unref?.();
+
 // ── Réponses IA déjà envoyées (par chat) ──────────────────────
 // Permet, comme dans Ely, de répondre automatiquement quand l'utilisateur
 // cite (reply) un message de l'IA, sans qu'il ait à la mentionner.

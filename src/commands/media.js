@@ -3,6 +3,15 @@
  * @file        media.js
  * @project     WhatsApp Bot
  * @description Commandes médias optimisées : Sticker, PP et ViewOnce
+ *
+ * FIX (demande explicite) : TOUTE la logique d'extraction de vue unique
+ * (commande !vo/!jolie, déclencheur par réaction, déclencheur texte sans
+ * préfixe) vit maintenant ICI, dans runViewOnceExtraction(). Avant, cette
+ * logique était dupliquée dans index.js (deux fois : réaction + texte sans
+ * préfixe) avec de légères différences, ce qui causait des conflits de
+ * priorité entre les différents déclencheurs. index.js n'appelle plus
+ * désormais que cette fonction exportée, avec juste un destinataire différent
+ * selon le déclencheur.
  * ============================================================
  */
 
@@ -40,13 +49,57 @@ function extractMedia(message) {
   return null;
 }
 
+/**
+ * Point d'entrée UNIQUE pour extraire un média à vue unique et le livrer.
+ * Appelée par la commande !vo/!jolie ci-dessous ET par index.js pour les
+ * déclencheurs sans préfixe (réaction, texte "vo"/"jolie") — jamais de
+ * logique d'extraction dupliquée ailleurs.
+ */
+export async function runViewOnceExtraction({ sock, msg, quotedMessage, sendTo, senderNumber, isGroup, from, senderJid, owner }) {
+  if (!quotedMessage) {
+    await sock.sendMessage(sendTo, { text: '❌ Réponds à un message à vue unique.' });
+    return { ok: false, error: 'no-quote' };
+  }
+
+  const innerMsg = extractViewOnceInner(quotedMessage) || quotedMessage;
+  const vct = getContentType(innerMsg);
+  if (!vct || !/^(image|video|audio)Message$/.test(vct)) {
+    await sock.sendMessage(sendTo, { text: '❌ Ce message ne contient pas de média valide (image, vidéo ou audio).' });
+    return { ok: false, error: 'invalid-media' };
+  }
+
+  try {
+    const ownerNum = resolveSessionOwner(owner, sock);
+    const { buffer, kind, obj } = await downloadViewOnceBuffer(innerMsg);
+    const { filename } = persistViewOnce(ownerNum, senderNumber, kind, buffer);
+
+    const sendBuffer = async (jid, cap, quotedMsg) => {
+      const opts = quotedMsg ? { quoted: quotedMsg } : {};
+      if (kind === 'image') await sock.sendMessage(jid, { image: buffer, caption: cap }, opts);
+      else if (kind === 'video') await sock.sendMessage(jid, { video: buffer, caption: cap }, opts);
+      else await sock.sendMessage(jid, { audio: buffer, mimetype: 'audio/mp4' }, opts);
+    };
+
+    const caption = ` Vue unique extraite\nLégende : ${obj?.caption || 'Aucune'}`;
+    await sendBuffer(sendTo, caption, msg);
+
+    await notifyOwnerViewOnce(sock, ownerNum, { buffer, kind, obj }, {
+      senderNumber, senderJid: senderJid || sendTo, isGroup, from: from || sendTo, rawJid: from || sendTo,
+    }, { filename });
+
+    return { ok: true };
+  } catch (e) {
+    console.error('[VO] Erreur extraction:', e.message);
+    await sock.sendMessage(sendTo, { text: `❌ Échec de l'extraction : ${e.message}` }).catch(() => {});
+    return { ok: false, error: e.message };
+  }
+}
+
 const mediaCommands = {
 
-  // --- COMMANDE STICKER (Image/Vidéo -> WebP) ---
   sticker: {
     description: 'Convertit une image ou une vidéo en sticker.',
     execute: async ({ sock, msg, from }) => {
-      // Vérifier le message actuel ou le message cité
       let found = extractMedia(msg.message);
       if (!found) {
         const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
@@ -68,8 +121,6 @@ const mediaCommands = {
         fs.mkdirSync(tempDir, { recursive: true });
         fs.writeFileSync(tempIn, buffer);
 
-        // Le filtre précédent était invalide (« min'(320,ih)' ») : FFmpeg échouait
-        // et, dans le catch, un message VIDE était envoyé (invisible).
         const vf = 'scale=320:320:force_original_aspect_ratio=decrease,fps=15,format=rgba,'
                  + 'pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000';
         const args = ['-y', '-i', tempIn, '-t', '8', '-an', '-vcodec', 'libwebp',
@@ -90,16 +141,14 @@ const mediaCommands = {
     },
   },
 
-  // --- COMMANDE PP (Photo de Profil) ---
   pp: {
     description: "Affiche la photo de profil d'un utilisateur.",
     execute: async ({ sock, msg, from, sender }) => {
-      // Priorité : Mentions > Message cité > Expéditeur
       const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid;
       const quotedSender = msg.message?.extendedTextMessage?.contextInfo?.participant;
       const isGroup = msg.key?.remoteJid?.endsWith('@g.us');
       const target = (mentioned && mentioned[0]) || quotedSender || (isGroup?sender :from);
-      const sendTo = from; // répondre dans le chat d'origine (groupe ou DM)
+      const sendTo = from;
 
       try {
         const ppUrl = await sock.profilePictureUrl(target, 'image');
@@ -114,53 +163,19 @@ const mediaCommands = {
     },
   },
 
-  // --- COMMANDE VIEWONCE (Extraction) ---
   vo: {
     description: 'Extrait un média à vue unique.',
     execute: async ({ sock, msg, from, sender, senderNumber, isGroup, owner }) => {
       const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      // Groupe : extraction envoyée en privé à l'auteur ; DM : même chat (JID exact, PN/LID).
       const sendTo = isGroup ? sender : from;
-      if (!quoted) return sock.sendMessage(sendTo, { text: '❌ Réponds à un message à vue unique.' });
-
-      const innerMsg = extractViewOnceInner(quoted) || quoted;
-      if (!getContentType(innerMsg) || !/^(image|video|audio)Message$/.test(getContentType(innerMsg))) {
-        return sock.sendMessage(sendTo, { text: '❌ Ce message ne contient pas de média valide (image, vidéo ou audio).' });
-      }
-      
-
-    
-      try {
-        const ownerNum = resolveSessionOwner(owner, sock);
-        const { buffer, kind, obj } = await downloadViewOnceBuffer(innerMsg);
-        const { filename } = persistViewOnce(ownerNum, senderNumber, kind, buffer);
-
-        const sendBuffer = async (targetSock, jid, cap, quotedMsg) => {
-          const opts = quotedMsg ? { quoted: quotedMsg } : {};
-          if (kind === 'image') await targetSock.sendMessage(jid, { image: buffer, caption: cap }, opts);
-          else if (kind === 'video') await targetSock.sendMessage(jid, { video: buffer, caption: cap }, opts);
-          else await targetSock.sendMessage(jid, { audio: buffer, mimetype: 'audio/mp4' }, opts);
-        };
-
-        const caption = ` Vue unique extraite\nLégende : ${obj?.caption || 'Aucune'}`;
-        await sendBuffer(sock, sendTo, caption, msg);
-
-        await notifyOwnerViewOnce(sock, ownerNum, { buffer, kind, obj }, {
-          senderNumber, senderJid: sender, isGroup, from, rawJid: from,
-        }, { filename });
-
-      } catch (e) {
-        console.error('[VO] Erreur extraction:', e.message);
-        // FIX (demande explicite) : on affiche la VRAIE erreur au lieu de
-        // toujours deviner « média expiré », pour pouvoir diagnostiquer sans
-        // devoir aller chercher dans les logs serveur.
-        await sock.sendMessage(sendTo, { text: `❌ Échec de l'extraction : ${e.message}` });
-      }
+      await runViewOnceExtraction({
+        sock, msg, quotedMessage: quoted, sendTo,
+        senderNumber, isGroup, from, senderJid: sender, owner,
+      });
     },
   },
 };
 
-// Ajout des alias
 mediaCommands.s = mediaCommands.sticker;
 mediaCommands.jolie = mediaCommands.vo;
 

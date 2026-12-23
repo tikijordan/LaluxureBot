@@ -254,7 +254,11 @@ import { cleanupStaleSessionDocs, saveAllActiveSessions, restoreSessionFromAtlas
 // pour le mode public/private (avant, index.js le lisait depuis commands/security.js).
 import { isOwnerSender, ensureBotModeFile, canUseBot, getBotMode } from './utils/botmode.js';
 import { resolveIsOwner, extractMessageBody } from './utils/message.js';
-import { autoSaveViewOnce, isViewOnceMessage, extractViewOnceInner, downloadViewOnceBuffer, persistViewOnce, notifyOwnerViewOnce } from './utils/viewonce.js';
+import { autoSaveViewOnce, isViewOnceMessage } from './utils/viewonce.js';
+// FIX (centralisation demandée) : toute la logique d'extraction de vue
+// unique vit dans media.js — index.js ne fait plus qu'appeler cette seule
+// fonction, pour les deux déclencheurs sans préfixe (réaction, texte).
+import { runViewOnceExtraction } from './commands/media.js';
 import { isAntilinkEnabled } from './utils/antilink.js';
 import { getFilters as getBadWordFilters } from './utils/filter.js';
 import { getSlowmode } from './utils/slowmode.js';
@@ -339,27 +343,11 @@ function forgetSession(sid) {
     if (st?.atlasTimer) { clearTimeout(st.atlasTimer); st.atlasTimer = null; }
 }
 
-// ── Santé de session : on surveille le flux ENTRANT, pas les envois ──
-// Un socket peut rester "open" alors que le flux entrant est mort : le bot envoie
-// normalement mais ne reçoit plus rien. On ne se base donc plus sur des messages de
-// test envoyés à soi-même (spam + faux positifs) : on mesure le silence réel de
-// WhatsApp. Aucune récupération ne supprime d'identifiants ni de clés.
-// FIX (« connecté mais muet ») : touchSession() est appelé pour TOUT
-// événement entrant, y compris les messages ILLISIBLES (CIPHERTEXT). Une
-// session dont le déchiffrement est cassé (clés de session corrompues)
-// continue donc à « recevoir des événements » indéfiniment — RECEIVE_STALL_MS
-// ci-dessous ne se déclenche JAMAIS dans ce cas précis, puisqu'il ne mesure
-// que l'absence totale d'événement, pas l'absence de message LISIBLE. Ces
-// deux constantes détectent spécifiquement ce cas : des messages arrivent
-// (cipherCount augmente) mais aucun ne se déchiffre depuis longtemps.
-const CIPHER_STALL_THRESHOLD = 5;                // messages illisibles avant suspicion
-const CIPHER_STALL_WINDOW_MS = 10 * 60 * 1000;   // sans AUCUN déchiffrement réussi sur cette durée
-const RECEIVE_STALL_MS       = 30 * 60 * 1000;   // 30 min de silence entrant = flux suspect
-const STALL_RESTART_FIRST_MS = 30 * 60 * 1000;   // délai mini entre deux rafraîchissements
-const STALL_RESTART_MAX_MS   = 6 * 60 * 60 * 1000; // plafond du délai (double à chaque fois)
+// RETIRÉ (demande explicite) : les constantes du watchdog proactif
+// (CIPHER_STALL_*, RECEIVE_STALL_MS, STALL_RESTART_*, IQ_CHECK_TIMEOUT_MS)
+// ont disparu avec lui. Il ne reste que les réglages du socket lui-même.
 const WA_QUERY_TIMEOUT_MS    = 120 * 1000;       // jamais 0 : une requête perdue ne doit pas bloquer la réception
 const WA_MAX_MSG_RETRY       = 5;                // demandes de renvoi d'un message illisible
-const IQ_CHECK_TIMEOUT_MS    = 20 * 1000;
 
 // Cache des messages récents : sert à répondre aux « retry receipts » de WhatsApp.
 // Sans ce cache, getMessage() renvoie undefined et WhatsApp ne peut pas récupérer un
@@ -933,30 +921,19 @@ async function startSession(sessionId, phoneNumber = null) {
                 const cached = state.msgCache?.get(key.id);
                 addLog('info', `[${state.id}] REACTION (owner) reçue: text="${reaction?.text}" targetId=${key?.id} enCache=${!!cached} dejaVu=${processedMsgIds.has(key?.id)} remoteJid=${key?.remoteJid}`);
                 if (!cached) continue; // message inconnu (pas reçu pendant cette session, ou trop ancien/évincé du cache)
-                const inner = extractViewOnceInner(cached.msg.message);
-                if (!inner) {
-                    const m = cached.msg.message || {};
-                    addLog('warn', `[${state.id}] Réaction sur un message NON reconnu comme vue unique — ct=${getContentType(m)} keys=${Object.keys(m).join(',')} hasEphemeral=${!!m.ephemeralMessage}`);
-                    continue;
-                }
-                try {
-                    const { buffer, kind, obj } = await downloadViewOnceBuffer(inner);
-                    const { filename } = persistViewOnce(OWNER, cached.senderNumber, kind, buffer);
-                    await notifyOwnerViewOnce(sock, OWNER, { buffer, kind, obj }, {
-                        senderNumber: cached.senderNumber,
-                        senderJid: cached.senderJid,
-                        isGroup: cached.isGroup,
-                        from: cached.from,
-                        rawJid: cached.rawJid,
-                    }, { filename });
-                    addLog('info', `[${state.id}] VO récupérée via réaction manuelle (secours)`);
-                } catch (e) {
-                    console.error('[VO réaction] Erreur extraction:', e.message);
-                    try {
-                        await sock.sendMessage(`${OWNER}@s.whatsapp.net`, {
-                            text: `❌ Échec de l'extraction par réaction : ${e.message}\nDe: @${cached.senderNumber}`,
-                        });
-                    } catch {}
+                // FIX (centralisation demandée) : toute la logique d'extraction
+                // vit désormais dans media.js (runViewOnceExtraction) — plus de
+                // copie de cette logique ici, pour éviter les conflits de priorité
+                // entre les différents déclencheurs (réaction, texte, commande).
+                const voResult = await runViewOnceExtraction({
+                    sock, msg: cached.msg, quotedMessage: cached.msg.message,
+                    sendTo: `${OWNER}@s.whatsapp.net`,
+                    senderNumber: cached.senderNumber, isGroup: cached.isGroup,
+                    from: cached.from, senderJid: cached.senderJid, owner: OWNER,
+                });
+                if (voResult.ok) addLog('info', `[${state.id}] VO récupérée via réaction manuelle (secours)`);
+                else if (voResult.error === 'invalid-media') {
+                    addLog('warn', `[${state.id}] Réaction sur un message NON reconnu comme vue unique`);
                 }
             } catch (e) {
                 addLog('error', `[${state.id}] VO réaction: ${e.message}`);
@@ -1501,27 +1478,17 @@ async function startSession(sessionId, phoneNumber = null) {
                 if (isOwner && !isCmd && ['vo', 'jolie'].includes(body.trim().toLowerCase())) {
                     const quotedVO = (unwrapped?.[ct]?.contextInfo || {}).quotedMessage;
                     if (quotedVO) {
-                        (async () => {
-                            try {
-                                const inner = extractViewOnceInner(quotedVO) || quotedVO;
-                                const vct = getContentType(inner);
-                                if (!vct || !/^(image|video|audio)Message$/.test(vct)) {
-                                    await sock.sendMessage(`${OWNER}@s.whatsapp.net`, { text: '❌ Le message cité ne contient pas de média à vue unique valide.' });
-                                    return;
-                                }
-                                const { buffer, kind, obj } = await downloadViewOnceBuffer(inner);
-                                const { filename } = persistViewOnce(OWNER, senderNumber, kind, buffer);
-                                await notifyOwnerViewOnce(sock, OWNER, { buffer, kind, obj }, {
-                                    senderNumber, senderJid, isGroup, from, rawJid,
-                                }, { filename });
-                                addLog('info', `[${state.id}] VO récupérée via déclencheur texte « ${body.trim()} » (sans préfixe)`);
-                            } catch (e) {
-                                addLog('error', `[${state.id}] VO texte (${body.trim()}): ${e.message}`);
-                                try {
-                                    await sock.sendMessage(`${OWNER}@s.whatsapp.net`, { text: `❌ Échec de l'extraction : ${e.message}` });
-                                } catch {}
-                            }
-                        })();
+                        // FIX (centralisation demandée) : appel direct à la
+                        // fonction unique de media.js — plus de copie de cette
+                        // logique ici (évite les conflits de priorité entre
+                        // les différents déclencheurs de vue unique).
+                        runViewOnceExtraction({
+                            sock, msg, quotedMessage: quotedVO,
+                            sendTo: `${OWNER}@s.whatsapp.net`,
+                            senderNumber, isGroup, from, senderJid, owner: OWNER,
+                        }).then(r => {
+                            if (r.ok) addLog('info', `[${state.id}] VO récupérée via déclencheur texte « ${body.trim()} » (sans préfixe)`);
+                        }).catch(e => addLog('error', `[${state.id}] VO texte (${body.trim()}): ${e.message}`));
                         continue;
                     }
                 }
@@ -1727,136 +1694,12 @@ async function restoreFromEnvSessionString() {
     }
 }
 
-const WATCHDOG_INTERVAL   = 60 * 1000;       // check toutes les 60s
-const PING_TIMEOUT_MS     = 10 * 1000;        // 10s pour recevoir le pong WS
-function wsPingCheck(sock) {
-    return new Promise((resolve) => {
-        const ws = sock?.ws;
-        if (!ws || typeof ws.ping !== 'function') { resolve(true); return; } // pas de support ping → on laisse passer
-        const t = setTimeout(() => resolve(false), PING_TIMEOUT_MS); // timeout = zombie
-        try {
-            ws.ping(undefined, false, (err) => {
-                clearTimeout(t);
-                resolve(!err); // err = pas de pong ou WS fermé
-            });
-        } catch {
-            clearTimeout(t);
-            resolve(false);
-        }
-    });
-}
-
-// Vérifie que le canal de réception répond encore (aller-retour IQ avec les serveurs
-// WhatsApp). Si même ça ne répond pas, le socket est mort même si ws.readyState === 1.
-async function iqLivenessCheck(sock, ownNumber) {
-    if (!sock || typeof sock.fetchStatus !== 'function' || !ownNumber) return true;
-    try {
-        await Promise.race([
-            sock.fetchStatus(`${ownNumber}@s.whatsapp.net`),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('iq-timeout')), IQ_CHECK_TIMEOUT_MS)),
-        ]);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-/**
- * Watchdog de réception.
- * Principe : une session saine reçoit régulièrement des messages de WhatsApp.
- * Un silence total alors que le socket annonce « open » = flux entrant mort.
- * On rafraîchit alors UNIQUEMENT le socket, jamais les identifiants, et avec un
- * délai croissant pour éviter les boucles de reconnexion.
- */
-async function checkSessionHealth(id, state) {
-    if (!state || state.restarting || state.healthChecking) return;
-    if (state.connection !== 'open' || !state.sock) return;
-    state.healthChecking = true;
-    try {
-        await checkSessionHealthInner(id, state);
-    } finally {
-        state.healthChecking = false;
-    }
-}
-
-async function checkSessionHealthInner(id, state) {
-    // 1. WebSocket réellement fermé → on relance.
-    const wsState = state.sock.ws?.readyState;
-    if (wsState !== undefined && wsState !== 1) {
-        restartSocket(state, { reason: `websocket fermé (readyState=${wsState})`, delayMs: 3000 });
-        return;
-    }
-
-    // 1.5. Déchiffrement cassé : des messages ARRIVENT (cipherCount augmente
-    // à chaque CIPHERTEXT) mais aucun ne se déchiffre depuis longtemps. Comme
-    // ces échecs comptent comme de l'activité pour touchSession(), le check
-    // #2 ci-dessous ne voit AUCUN silence et ne se déclenche jamais — la
-    // session reste « connectée » sans jamais pouvoir répondre à rien. Une
-    // seule tentative de réparation par connexion (cipherRepairDone) :
-    // republication des prekeys (répare la cause la plus fréquente : un lot
-    // de prekeys épuisé ou désynchronisé côté WhatsApp) puis redémarrage du
-    // socket (identifiants conservés).
-    if (!state.cipherRepairDone && (state.cipherCount || 0) >= CIPHER_STALL_THRESHOLD) {
-        const lastGood = state.lastDeliveryAt || state.lastConnectedAt || 0;
-        const sinceGood = Date.now() - lastGood;
-        if (sinceGood >= CIPHER_STALL_WINDOW_MS) {
-            state.cipherRepairDone = true;
-            addLog('warn', `[Watchdog] [${id}] ${state.cipherCount} message(s) illisible(s), aucun déchiffré depuis ${Math.round(sinceGood / 60000)} min — réparation (prekeys + redémarrage du socket)`);
-            try {
-                if (typeof state.sock.uploadPreKeys === 'function') await state.sock.uploadPreKeys();
-            } catch (e) {
-                addLog('warn', `[Watchdog] [${id}] Republication des prekeys impossible: ${e.message}`);
-            }
-            restartSocket(state, { reason: 'déchiffrement cassé (prekeys republiées)', delayMs: 3000 });
-            return;
-        }
-    }
-
-    // 2. Silence total du flux entrant.
-    const last = state.lastEventAt || state.lastConnectedAt || Date.now();
-    const silentMs = Date.now() - last;
-    if (silentMs < RECEIVE_STALL_MS) return;
-
-    // Diagnostic non intrusif : WS ping puis aller-retour IQ.
-    const wsAlive = await wsPingCheck(state.sock);
-    const iqAlive = wsAlive ? await iqLivenessCheck(state.sock, state.connectedNumber) : false;
-    if (!sessions.has(id) || state.connection !== 'open' || !state.sock) return;
-
-    // FIX (redémarrage forcé toutes les ~31 min même avec ws=ok, iq=ok) : la
-    // condition ne protégeait un socket sain que s'il était DÉJÀ dans une
-    // fenêtre de cooldown active. Au tout premier passage d'une période
-    // calme (aucun cooldown encore enregistré), cooldownActive valait false
-    // même avec wsAlive && iqAlive tous les deux vrais — donc le code
-    // continuait et redémarrait quand même un socket parfaitement sain.
-    // Comme chaque redémarrage réinitialise le compteur de silence, ça
-    // recommençait pile toutes les ~30-31 minutes, à l'infini — des
-    // redémarrages inutiles et répétés qui ont fini par ressembler à un
-    // comportement suspect pour WhatsApp (déconnexion 401 observée ensuite).
-    // Un socket qui répond (ws+iq) n'est JAMAIS redémarré, point final — 30
-    // min sans message de chat est parfaitement normal (nuit, groupe calme).
-    if (wsAlive && iqAlive) return;
-
-    // À partir d'ici, le socket ne répond VRAIMENT plus plus (ws ou iq muet) :
-    // on relance, avec un cooldown qui s'allonge si ça se reproduit trop vite.
-    const now = Date.now();
-    const cooldown = state.stallCooldownMs || 0;
-    const cooldownActive = state.lastStallRestartAt && now - state.lastStallRestartAt < cooldown;
-    if (cooldownActive) return;
-
-    state.lastStallRestartAt = now;
-    state.stallCooldownMs = Math.min(cooldown ? cooldown * 2 : STALL_RESTART_FIRST_MS, STALL_RESTART_MAX_MS);
-    state.stallRestarts = (state.stallRestarts || 0) + 1;
-
-    addLog('warn', `[Watchdog] [${id}] Aucun message depuis ${Math.round(silentMs/60000)} min (ws=${wsAlive ? 'ok' : 'muet'}, iq=${iqAlive ? 'ok' : 'muet'}) — rafraîchissement du socket #${state.stallRestarts} (session conservée)`);
-    restartSocket(state, {
-        reason: `flux entrant muet depuis ${Math.round(silentMs/60000)} min`,
-        delayMs: 3000,
-    });
-}
-
-setInterval(() => {
-    for (const [id, state] of sessions) checkSessionHealth(id, state).catch(() => {});
-}, WATCHDOG_INTERVAL).unref?.();
+// RETIRÉ (demande explicite) : tout le watchdog proactif (ping WS, aller-retour
+// IQ, détection de « silence » ou de déchiffrement cassé) qui redémarrait le
+// socket de sa propre initiative, même quand WhatsApp n'avait rien demandé.
+// Le bot ne se déconnecte/reconnecte plus QUE quand WhatsApp lui-même ferme la
+// connexion (géré par connection.update), ou sur action manuelle depuis le
+// dashboard (restartSocket, conservé pour ces deux usages).
 async function loadExistingSessions() {
     // Les sessions locales sur disque sont la source de vérité. On ne bloque
     // JAMAIS le démarrage à cause d'un verrou Mongo détenu par un autre service :
