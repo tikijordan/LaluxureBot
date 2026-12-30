@@ -2244,28 +2244,6 @@ loadExistingSessions().catch(e => console.error('[Boot] Erreur loadExistingSessi
     addLog('info', `[SelfPing] Keep-alive activé (toutes les ${PING_INTERVAL_MS / 60000} min) — désactive avec SELF_PING=0`);
 
 ////////////////////
-// PING_SESSION — vérification périodique de la santé des sessions
-////////////////////
-const PING_SESSION_INTERVAL = 15 * 60 * 1000;
-let pingSessionTimer = null;
-
-// Le faux « lastActivity » a été supprimé : il masquait les sessions réellement
-// muettes. La surveillance se fait maintenant sur le flux entrant (checkSessionHealth).
-function startPingSession() {
-    if (pingSessionTimer) clearInterval(pingSessionTimer);
-    pingSessionTimer = setInterval(() => {
-        for (const [id, state] of sessions) checkSessionHealth(id, state).catch(() => {});
-    }, PING_SESSION_INTERVAL);
-}
-
-function stopPingSession() {
-    if (pingSessionTimer) {
-        clearInterval(pingSessionTimer);
-        pingSessionTimer = null;
-    }
-}
-
-////////////////////
 // restartSession — Comme Ctrl+C : arrêt propre + redémarrage immédiat
 ////////////////////
 function restartSession() {
@@ -2280,8 +2258,5 @@ function restartSession() {
     }
     addLog('success', `[restart] ${count} session(s) relancée(s) — creds.json et clés intacts`);
 }
-
-// Démarrage automatique du PING_SESSION au startup
-startPingSession();
 
 })();
