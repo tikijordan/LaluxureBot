@@ -239,7 +239,7 @@ import { getInstanceOwnerId, releaseLock, startLockHeartbeat, tryAcquireLock } f
 // getBotMode vient de utils/botmode.js, comme dans handler.js : une seule source de vérité
 // pour le mode public/private (avant, index.js le lisait depuis commands/security.js).
 import { isOwnerSender, ensureBotModeFile, canUseBot, getBotMode } from './utils/botmode.js';
-import { resolveIsOwner, extractMessageBody } from './utils/message.js';
+import { cacheLidMapping, resolveIsOwner, extractMessageBody } from './utils/message.js';
 import { autoSaveViewOnce, isViewOnceMessage } from './utils/viewonce.js';
 // FIX (centralisation demandée) : toute la logique d'extraction de vue
 // unique vit dans media.js — index.js ne fait plus qu'appeler cette seule
@@ -903,15 +903,11 @@ async function startSession(sessionId, phoneNumber = null) {
     sock.ev.on('lid-mapping.update', ({ pn, lid }) => {
         if (!isCurrentSocket(state, sock)) return;
         if (!pn || !lid) return;
-        const pnNum  = pn.split(':')[0].split('@')[0].replace(/\D/g, '');
-        const lidNum = lid.split('@')[0].split(':')[0];
-        if (!state.lidCache) state.lidCache = {};
-        state.lidCache[lidNum] = pnNum;   // LID → numéro
-        state.lidCache[pnNum]  = lidNum;  // numéro → LID (pour lookup inverse)
+        const previousOwnerLid = state.ownerLid;
         const ownerNum = (state.connectedNumber || sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
-        if (ownerNum && pnNum === ownerNum && state.ownerLid !== lidNum) {
-            state.ownerLid = lidNum;
-            addLog('info', `[${state.id}] ownerLid corrigé via lid-mapping.update: ${lidNum}`);
+        cacheLidMapping(state, pn, lid, [ownerNum, process.env.OWNER_NUMBER]);
+        if (state.ownerLid && state.ownerLid !== previousOwnerLid) {
+            addLog('info', `[${state.id}] ownerLid corrigé via lid-mapping.update: ${state.ownerLid}`);
         }
     });
 
@@ -1472,8 +1468,21 @@ async function startSession(sessionId, phoneNumber = null) {
                 const OWNER_PERSONAL = (process.env.OWNER_NUMBER || '').replace(/\D/g, '').replace(/^0+/, '');
                 const from  = isGroup ? rawJid : rawJid;
                 const participantRaw = msg.key.participant || '';
+                const participantAlt = msg.key.participantAlt || '';
                 let senderJid, senderNumber;
                 const cleanPhone = jid => (jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+                const identityJids = isGroup
+                    ? [participantRaw, participantAlt]
+                    : [rawJid, msg.key.remoteJidAlt || ''];
+                const identityLid = identityJids.find(jid => jid.endsWith('@lid'));
+                const identityPn = identityJids.find(jid => jid.endsWith('@s.whatsapp.net'));
+                if (identityLid && identityPn) {
+                    const previousOwnerLid = state.ownerLid;
+                    cacheLidMapping(state, identityPn, identityLid, [OWNER, OWNER_PERSONAL]);
+                    if (state.ownerLid && state.ownerLid !== previousOwnerLid) {
+                        addLog('info', `[${state.id}] ownerLid appris depuis le message owner: ${state.ownerLid}`);
+                    }
+                }
                 const bodyEarly = extractMessageBody(msg).trimStart();
                 const pfxEarly  = detectCmdPrefix(bodyEarly);
                 const isCmdEarly = !!pfxEarly;
@@ -1540,6 +1549,10 @@ async function startSession(sessionId, phoneNumber = null) {
                     senderJid    = senderNumber + '@s.whatsapp.net';
                     // Pour la détection owner, on garde le LID original si c'en est un
                     if (rawIsLid) {
+                        senderNumber = state.lidCache?.[senderNumber]
+                            || (msg.key.remoteJidAlt && !msg.key.remoteJidAlt.endsWith('@lid')
+                                ? cleanPhone(msg.key.remoteJidAlt)
+                                : senderNumber);
                         senderJid = rawJid;
                     }
                 }

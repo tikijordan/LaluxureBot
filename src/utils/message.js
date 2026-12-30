@@ -2,6 +2,21 @@ import { getContentType } from '@whiskeysockets/baileys';
 
 export const normalizePhone = n => (n || '').replace(/\D/g, '').replace(/^0+/, '');
 
+export function cacheLidMapping(state, pnJid, lidJid, ownerNumbers = []) {
+    const jidUser = jid => String(jid || '').split('@')[0].split(':')[0];
+    const pnNumber = normalizePhone(jidUser(pnJid));
+    const lidNumber = normalizePhone(jidUser(lidJid));
+    if (!pnNumber || !lidNumber) return false;
+
+    state.lidCache ||= {};
+    state.lidCache[lidNumber] = pnNumber;
+    state.lidCache[pnNumber] = lidNumber;
+    if (ownerNumbers.some(number => normalizePhone(number) === pnNumber)) {
+        state.ownerLid = lidNumber;
+    }
+    return true;
+}
+
 export function unwrapMessageContent(message, depth = 0) {
     if (!message || depth > 4) return message;
     if (message.ephemeralMessage?.message) return unwrapMessageContent(message.ephemeralMessage.message, depth + 1);
