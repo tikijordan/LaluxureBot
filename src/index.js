@@ -137,6 +137,7 @@ const gracefulExit = async (signal) => {
     shuttingDown = true;
     console.log(`[Process] ${signal} — sauvegarde finale vers Atlas avant arrêt...`);
     await saveAllToAtlasBeforeExit();
+    await releaseSessionInstanceLock();
     console.log('[Process] ✅ Sauvegarde finale terminée');
     process.exit(0);
 };
@@ -145,6 +146,7 @@ process.on('SIGTERM', () => gracefulExit('SIGTERM'));
 // nodemon redémarre avec SIGUSR2 : on sauvegarde puis on laisse le signal tuer le processus
 process.once('SIGUSR2', async () => {
     await saveAllToAtlasBeforeExit();
+    await releaseSessionInstanceLock();
     process.kill(process.pid, 'SIGUSR2');
 });
 const processedMsgIds = new Map(); // msgId → timestamp
@@ -232,7 +234,8 @@ import { handleTriviaAnswer } from './commands/games.js';
 import { runChatbotTurn, chatbotKey } from './commands/ai2.js';
 import { trackMessage as trackGroupMsg } from './utils/groupstats.js';
 // migrateSessionId n'est plus importée : plus aucun renommage de session (voir plus bas).
-import { cleanupStaleSessionDocs, saveAllActiveSessions, restoreSessionFromAtlasIfNewer, listSessionsMongo, connectMongo, saveSessionMongo, restoreAllSessions, deleteSessionMongo, deleteAllSessionsMongo, readSessionFiles } from './utils/mongostore.js';
+import { cleanupStaleSessionDocs, saveAllActiveSessions, restoreSessionFromAtlasIfNewer, listSessionsMongo, connectMongo, getMongoDb, saveSessionMongo, restoreAllSessions, deleteSessionMongo, deleteAllSessionsMongo, readSessionFiles } from './utils/mongostore.js';
+import { getInstanceOwnerId, releaseLock, startLockHeartbeat, tryAcquireLock } from './utils/instancelock.js';
 // getBotMode vient de utils/botmode.js, comme dans handler.js : une seule source de vérité
 // pour le mode public/private (avant, index.js le lisait depuis commands/security.js).
 import { isOwnerSender, ensureBotModeFile, canUseBot, getBotMode } from './utils/botmode.js';
@@ -254,9 +257,24 @@ import { getWelcomeConfig } from './utils/welcome.js';
 import { isCaptchaEnabled, createChallenge } from './utils/captcha.js';
 import { log as logGroupAction } from './utils/grouplogs.js';
 const sessions = new Map();
-// Sessions locales = source de vérité. Aucun verrou d'instance ne doit empêcher
-// le chargement des dossiers présents dans data/sessions.
-global.instanceLockHeld = true;
+const INSTANCE_LOCK_NAME = process.env.INSTANCE_LOCK_NAME || 'laluxurebot-whatsapp-session';
+const INSTANCE_LOCK_OWNER_ID = getInstanceOwnerId();
+const lockTtlEnv = Number.parseInt(process.env.INSTANCE_LOCK_TTL_MS || '90000', 10);
+const INSTANCE_LOCK_TTL_MS = Number.isFinite(lockTtlEnv) ? Math.max(30_000, lockTtlEnv) : 90_000;
+const lockHeartbeatEnv = Number.parseInt(process.env.INSTANCE_LOCK_HEARTBEAT_MS || '30000', 10);
+const INSTANCE_LOCK_HEARTBEAT_MS = Number.isFinite(lockHeartbeatEnv)
+    ? Math.min(Math.floor(INSTANCE_LOCK_TTL_MS / 2), Math.max(10_000, lockHeartbeatEnv))
+    : 30_000;
+const INSTANCE_LOCK_RETRY_MS = Math.min(15_000, INSTANCE_LOCK_HEARTBEAT_MS);
+const INSTANCE_DEPLOY_ID = process.env.RENDER_INSTANCE_ID
+    || process.env.RENDER_GIT_COMMIT
+    || process.env.RAILWAY_REPLICA_ID
+    || 'local';
+let instanceLockHeartbeat = null;
+let instanceLockRetryTimer = null;
+let sessionStartupInProgress = false;
+let lockWaitReason = null;
+global.instanceLockHeld = false;
 
 // Déballe les enveloppes WhatsApp : messages éphémères, vue unique, message modifié.
 function unwrapMessage(m) {
@@ -379,7 +397,7 @@ function isCurrentSocket(state, sock) {
 // C'est la seule action de récupération : elle rafraîchit le flux entrant sans casser
 // l'appairage, sans supprimer de fichier et sans nouveau QR code.
 function restartSocket(state, { reason = 'inconnu', delayMs = 2000 } = {}) {
-    if (!state || state.restarting) return false;
+    if (!global.instanceLockHeld || !state || state.restarting) return false;
     state.restarting = true;
     state.lastRestartReason = reason;
     state.lastRestartAt = Date.now();
@@ -525,7 +543,106 @@ function addLog(level, msg) {
     console.log(`[${entry.time.slice(11,19)}] ${icon} ${msg}`);
 }
 
+function scheduleSessionStartupRetry(reason, delayMs = INSTANCE_LOCK_RETRY_MS) {
+    if (reason && reason !== lockWaitReason) {
+        lockWaitReason = reason;
+        addLog('warn', reason);
+    }
+    if (instanceLockRetryTimer) return;
+    instanceLockRetryTimer = setTimeout(() => {
+        instanceLockRetryTimer = null;
+        loadExistingSessions().catch(error => {
+            addLog('error', `[Lock] Nouvelle tentative de démarrage: ${error.message}`);
+            scheduleSessionStartupRetry(null);
+        });
+    }, delayMs);
+    instanceLockRetryTimer.unref?.();
+}
+
+function stopSessionsAfterLockLoss() {
+    for (const state of sessions.values()) {
+        clearReconnectTimer(state.id);
+        if (state.pingInterval) {
+            clearInterval(state.pingInterval);
+            state.pingInterval = null;
+        }
+        const sock = state.sock;
+        state.sock = null;
+        state.connection = 'close';
+        state.restarting = false;
+        try { sock?.ws?.close(); } catch {}
+        try {
+            const ending = sock?.end();
+            ending?.catch?.(() => {});
+        } catch {}
+    }
+}
+
+async function acquireSessionInstanceLock(db) {
+    if (!db) {
+        if (process.env.NODE_ENV === 'production') return false;
+        global.instanceLockHeld = true;
+        lockWaitReason = null;
+        addLog('warn', '[Lock] MongoDB indisponible — verrou distribué désactivé en environnement local');
+        return true;
+    }
+
+    const result = await tryAcquireLock({
+        db,
+        lockName: INSTANCE_LOCK_NAME,
+        ownerId: INSTANCE_LOCK_OWNER_ID,
+        ttlMs: INSTANCE_LOCK_TTL_MS,
+        deployId: INSTANCE_DEPLOY_ID,
+    });
+    if (!result.ok) {
+        global.instanceLockHeld = false;
+        scheduleSessionStartupRetry(
+            `[Lock] Une autre instance gère la session WhatsApp (${result.holderDeploy || result.holder}); démarrage en attente`
+        );
+        return false;
+    }
+
+    global.instanceLockHeld = true;
+    lockWaitReason = null;
+    instanceLockHeartbeat?.stop();
+    instanceLockHeartbeat = startLockHeartbeat({
+        db,
+        lockName: INSTANCE_LOCK_NAME,
+        ownerId: INSTANCE_LOCK_OWNER_ID,
+        ttlMs: INSTANCE_LOCK_TTL_MS,
+        intervalMs: INSTANCE_LOCK_HEARTBEAT_MS,
+        deployId: INSTANCE_DEPLOY_ID,
+        onLost: holder => {
+            global.instanceLockHeld = false;
+            instanceLockHeartbeat = null;
+            addLog('error', `[Lock] Verrou perdu au profit de ${holder?.holderDeploy || holder?.holder || 'une autre instance'} — fermeture des sockets`);
+            stopSessionsAfterLockLoss();
+            scheduleSessionStartupRetry('[Lock] En attente de récupérer le verrou WhatsApp');
+        },
+    });
+    addLog('success', `[Lock] Verrou WhatsApp acquis (${result.reason})`);
+    return true;
+}
+
+async function releaseSessionInstanceLock() {
+    if (instanceLockRetryTimer) {
+        clearTimeout(instanceLockRetryTimer);
+        instanceLockRetryTimer = null;
+    }
+    instanceLockHeartbeat?.stop();
+    instanceLockHeartbeat = null;
+    const db = getMongoDb();
+    if (db) {
+        await releaseLock({ db, lockName: INSTANCE_LOCK_NAME, ownerId: INSTANCE_LOCK_OWNER_ID });
+    }
+    global.instanceLockHeld = false;
+}
+
 async function startSession(sessionId, phoneNumber = null) {
+    if (!global.instanceLockHeld) {
+        addLog('warn', `[${sessionId}] Démarrage refusé : cette instance ne possède pas le verrou WhatsApp`);
+        return false;
+    }
     if (deletedSessionIds.has(sessionId)) {
         addLog('info', `[${sessionId}] Session supprimée — pas de redémarrage automatique`);
         return;
@@ -1213,7 +1330,10 @@ async function startSession(sessionId, phoneNumber = null) {
                 try { fse.removeSync(state.authPath || path.join(SESSIONS_ROOT, state.id)); } catch {}
                 sessions.delete(state.id);
                 await deleteSessionMongo(state.id).catch(() => {});
-                setTimeout(() => process.exit(0), 3000);
+                setTimeout(async () => {
+                    await releaseSessionInstanceLock();
+                    process.exit(0);
+                }, 3000);
             } else if (code === DisconnectReason.connectionReplaced) {
                 // Logique Ely : la session a été reprise sur un autre appareil
                 // (440). Tenter de se reconnecter crée une tempête qui dutte
@@ -1221,7 +1341,10 @@ async function startSession(sessionId, phoneNumber = null) {
                 // Render, il redémarre avec un état frais (sessions rechargées
                 // depuis le disque), et on ne se bat plus pour la session.
                 addLog('warn', `[${state.id}] Session remplacée sur un autre appareil (440) — arrêt du process (redémarrage auto)`);
-                setTimeout(() => process.exit(0), 1000);
+                setTimeout(async () => {
+                    await releaseSessionInstanceLock();
+                    process.exit(0);
+                }, 1000);
             } else {
                 // Logique Ely : déconnexion « classique » (408, 428, ou tout
                 // autre code non spécialement géré) → délai fixe, pas de backoff.
@@ -1720,74 +1843,77 @@ async function restoreFromEnvSessionString() {
     }
 }
 
-// RETIRÉ (demande explicite) : tout le watchdog proactif (ping WS, aller-retour
-// IQ, détection de « silence » ou de déchiffrement cassé) qui redémarrait le
-// socket de sa propre initiative, même quand WhatsApp n'avait rien demandé.
-// Le bot ne se déconnecte/reconnecte plus QUE quand WhatsApp lui-même ferme la
-// connexion (géré par connection.update), ou sur action manuelle depuis le
-// dashboard (restartSocket, conservé pour ces deux usages).
 async function loadExistingSessions() {
-    // Les sessions locales sur disque sont la source de vérité. On ne bloque
-    // JAMAIS le démarrage à cause d'un verrou Mongo détenu par un autre service :
-    // chaque dossier data/sessions/<id>/creds.json est chargé directement.
-    // Atlas ne sert qu'à récupérer une session absente du disque.
-    global.instanceLockHeld = true;
-
-    const mongoOk = await connectMongo();
-    if (mongoOk) {
-        addLog('info', '[MongoDB] Sauvegarde disponible — restauration des sessions absentes du disque...');
-        await restoreAllSessions(SESSIONS_ROOT).catch(e =>
-            addLog('warn', `[Atlas] restoreAllSessions: ${e.message}`)
-        );
-    } else {
-        addLog('warn', '[MongoDB] Indisponible — démarrage avec les sessions locales uniquement');
-        await restoreFromEnvSessionString();
-    }
-
-    // Lecture du disque APRÈS l'éventuelle restauration Atlas.
-    let sessionsToStart = [];
-    if (fs.existsSync(SESSIONS_ROOT)) {
-        sessionsToStart = fs.readdirSync(SESSIONS_ROOT).filter(d => {
-            try {
-                return fs.statSync(path.join(SESSIONS_ROOT, d)).isDirectory()
-                    && fs.existsSync(path.join(SESSIONS_ROOT, d, 'creds.json'));
-            } catch { return false; }
-        });
-    }
-
-    if (sessionsToStart.length === 0) {
-        addLog('info', 'Aucune session locale — créez-en une depuis le dashboard');
-        return;
-    }
-
-    // Une session par numéro : si un dossier temporaire (sess_xxx) et le dossier
-    // final (numéro) coexistent, on ne garde que le dossier le plus récent.
-    const byNumber = new Map();
-    for (const id of sessionsToStart.sort()) {
-        let num = id;
-        try {
-            const creds = JSON.parse(fs.readFileSync(path.join(SESSIONS_ROOT, id, 'creds.json'), 'utf-8'));
-            const me = creds?.me?.id || creds?.me?.user || '';
-            if (me) num = String(me).split('@')[0].split(':')[0];
-        } catch {}
-        const prev = byNumber.get(num);
-        if (!prev) {
-            byNumber.set(num, id);
-            continue;
+    if (sessionStartupInProgress || shuttingDown) return;
+    sessionStartupInProgress = true;
+    try {
+        const mongoOk = await connectMongo();
+        if (mongoOk) {
+            if (!await acquireSessionInstanceLock(getMongoDb())) {
+                scheduleSessionStartupRetry('[Lock] Verrou WhatsApp indisponible — démarrage différé');
+                return;
+            }
+            addLog('info', '[MongoDB] Sauvegarde disponible — restauration des sessions absentes du disque...');
+            await restoreAllSessions(SESSIONS_ROOT).catch(e =>
+                addLog('warn', `[Atlas] restoreAllSessions: ${e.message}`)
+            );
+        } else if (process.env.NODE_ENV === 'production') {
+            global.instanceLockHeld = false;
+            scheduleSessionStartupRetry('[Lock] MongoDB indisponible en production — sessions WhatsApp en attente', 60_000);
+            return;
+        } else {
+            await acquireSessionInstanceLock(null);
+            addLog('warn', '[MongoDB] Indisponible — démarrage avec les sessions locales uniquement');
+            await restoreFromEnvSessionString();
         }
-        try {
-            const newer = fs.statSync(path.join(SESSIONS_ROOT, id)).mtimeMs
-                > fs.statSync(path.join(SESSIONS_ROOT, prev)).mtimeMs;
-            if (newer) byNumber.set(num, id);
-        } catch {}
-    }
 
-    const list = [...new Set(byNumber.values())];
-    addLog('info', `${list.length} session(s) locale(s) lancée(s): ${list.join(', ')}`);
-    for (const [i, id] of list.entries()) {
-        setTimeout(() => {
-            startSession(id).catch(e => addLog('error', `[${id}] Démarrage: ${e.message}`));
-        }, i * 1500);
+        let sessionsToStart = [];
+        if (fs.existsSync(SESSIONS_ROOT)) {
+            sessionsToStart = fs.readdirSync(SESSIONS_ROOT).filter(d => {
+                try {
+                    return fs.statSync(path.join(SESSIONS_ROOT, d)).isDirectory()
+                        && fs.existsSync(path.join(SESSIONS_ROOT, d, 'creds.json'));
+                } catch { return false; }
+            });
+        }
+
+        if (sessionsToStart.length === 0) {
+            addLog('info', 'Aucune session locale — créez-en une depuis le dashboard');
+            return;
+        }
+
+        const byNumber = new Map();
+        for (const id of sessionsToStart.sort()) {
+            let num = id;
+            try {
+                const creds = JSON.parse(fs.readFileSync(path.join(SESSIONS_ROOT, id, 'creds.json'), 'utf-8'));
+                const me = creds?.me?.id || creds?.me?.user || '';
+                if (me) num = String(me).split('@')[0].split(':')[0];
+            } catch {}
+            const prev = byNumber.get(num);
+            if (!prev) {
+                byNumber.set(num, id);
+                continue;
+            }
+            try {
+                const newer = fs.statSync(path.join(SESSIONS_ROOT, id)).mtimeMs
+                    > fs.statSync(path.join(SESSIONS_ROOT, prev)).mtimeMs;
+                if (newer) byNumber.set(num, id);
+            } catch {}
+        }
+
+        const list = [...new Set(byNumber.values())];
+        addLog('info', `${list.length} session(s) locale(s) lancée(s): ${list.join(', ')}`);
+        for (const [i, id] of list.entries()) {
+            setTimeout(() => {
+                startSession(id).catch(e => addLog('error', `[${id}] Démarrage: ${e.message}`));
+            }, i * 1500);
+        }
+    } catch (error) {
+        addLog('error', `[Boot] Erreur chargement session: ${error.message}`);
+        scheduleSessionStartupRetry('[Lock] Échec du démarrage WhatsApp — nouvelle tentative programmée', 30_000);
+    } finally {
+        sessionStartupInProgress = false;
     }
 }
 
@@ -2092,13 +2218,18 @@ button:hover{background:#1fb858}
     }
 
     if (pathname==='/api/sessions' && method==='POST') {
+        if (!global.instanceLockHeld) {
+            return sendJson(res,{ error:'Cette instance ne possède pas le verrou WhatsApp' },503);
+        }
         if (sessions.size >= 10) return sendJson(res,{ error:'Maximum 10 sessions simultanées' },429);
         let body = {};
         try { body = await readBodySafe(req); } catch {}
         const phone = (body.phone||'').replace(/\D/g,'');
         const id = 'sess_'+Date.now();
         deletedSessionIds.delete(id);
-        await startSession(id, phone || null);
+        if (await startSession(id, phone || null) === false) {
+            return sendJson(res,{ error:'Cette instance ne possède pas le verrou WhatsApp' },503);
+        }
         const msg = phone ? 'Session créée, pairing code en cours...' : 'Session créée, QR en cours...';
         return sendJson(res,{ ok:true, sessionId:id, message:msg });
     }
@@ -2160,6 +2291,9 @@ button:hover{background:#1fb858}
 
     const pairmatch = pathname.match(/^\/api\/sessions\/([^/]+)\/pair$/);
     if (pairmatch && method==='POST') {
+        if (!global.instanceLockHeld) {
+            return sendJson(res,{error:'Cette instance ne possède pas le verrou WhatsApp'},503);
+        }
         const sid = sanitizeId(pairmatch[1]);
         if (!sid) return sendJson(res,{error:'ID invalide'},400);
         let body;
@@ -2172,7 +2306,9 @@ button:hover{background:#1fb858}
         try {
             if (!s.sock) {
                 deletedSessionIds.delete(sid);
-                await startSession(sid, phone);
+                if (await startSession(sid, phone) === false) {
+                    return sendJson(res,{error:'Cette instance ne possède pas le verrou WhatsApp'},503);
+                }
                 return sendJson(res,{ok:true, message:'Session démarrée, code en cours...'});
             }
             const code = await s.sock.requestPairingCode(phone);
@@ -2186,6 +2322,9 @@ button:hover{background:#1fb858}
 
     const rmatch = pathname.match(/^\/api\/sessions\/([^/]+)\/restart$/);
     if (rmatch && method==='POST') {
+        if (!global.instanceLockHeld) {
+            return sendJson(res,{error:'Cette instance ne possède pas le verrou WhatsApp'},503);
+        }
         const sid = sanitizeId(rmatch[1]);
         if (!sid) return sendJson(res,{error:'ID invalide'},400);
         const s = sessions.get(sid);
