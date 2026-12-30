@@ -593,7 +593,11 @@ function stopSessionsAfterLockLoss() {
 
 async function acquireSessionInstanceLock(db) {
     if (!db) {
-        if (process.env.NODE_ENV === 'production') return false;
+        if (process.env.NODE_ENV === 'production') {
+            global.instanceLockHeld = false;
+            scheduleSessionStartupRetry('[Lock] MongoDB indisponible — session WhatsApp en attente', 60_000);
+            return false;
+        }
         global.instanceLockHeld = true;
         lockWaitReason = null;
         addLog('warn', '[Lock] MongoDB indisponible — verrou distribué désactivé en environnement local');
@@ -1876,10 +1880,7 @@ async function loadExistingSessions() {
     try {
         const mongoOk = await connectMongo();
         if (mongoOk) {
-            if (!await acquireSessionInstanceLock(getMongoDb())) {
-                scheduleSessionStartupRetry('[Lock] Verrou WhatsApp indisponible — démarrage différé');
-                return;
-            }
+            if (!await acquireSessionInstanceLock(getMongoDb())) return;
             addLog('info', '[MongoDB] Sauvegarde disponible — restauration des sessions absentes du disque...');
             await restoreAllSessions(SESSIONS_ROOT).catch(e =>
                 addLog('warn', `[Atlas] restoreAllSessions: ${e.message}`)
