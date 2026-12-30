@@ -297,8 +297,22 @@ const MONGO_BACKUP_INTERVAL_MS = 2 * 60 * 60 * 1000;
 async function backupIfDue(st, number = st?.connectedNumber) {
     if (!st?.authPath || !number) return;
     if (Date.now() - (st.lastMongoBackupAt || 0) < MONGO_BACKUP_INTERVAL_MS) return;
-    st.lastMongoBackupAt = Date.now();
-    await saveSessionMongo(st.id, number, st.authPath).catch(() => {});
+    await backupSessionToMongo(st, number);
+}
+async function backupSessionToMongo(st, number = st?.connectedNumber || st?.id) {
+    const saved = await saveSessionMongo(st.id, number, st.authPath).catch(() => false);
+    if (saved) {
+        st.lastMongoBackupAt = Date.now();
+        st.lastMongoBackupWarningAt = null;
+        return true;
+    }
+
+    if (process.env.NODE_ENV === 'production'
+        && Date.now() - (st.lastMongoBackupWarningAt || 0) >= 5 * 60 * 1000) {
+        st.lastMongoBackupWarningAt = Date.now();
+        addLog('warn', `[${st.id}] Sauvegarde des clés de session vers MongoDB échouée — nouvelle tentative programmée`);
+    }
+    return false;
 }
 // Restaure depuis Atlas les sessions NON chargées dans ce processus, et seulement
 // si la copie Atlas est plus récente que le disque. Une session active n'est jamais touchée.
@@ -442,8 +456,7 @@ function scheduleAtlasBackup(st) {
     if (!st?.authPath || st.atlasTimer) return;
     st.atlasTimer = setTimeout(async () => {
         st.atlasTimer = null;
-        st.lastMongoBackupAt = Date.now();
-        await saveSessionMongo(st.id, st.connectedNumber || st.id, st.authPath).catch(() => {});
+        if (!await backupSessionToMongo(st)) scheduleAtlasBackup(st);
     }, ATLAS_DEBOUNCE_MS);
     st.atlasTimer.unref?.();
 }
@@ -647,9 +660,7 @@ async function startSession(sessionId, phoneNumber = null) {
         addLog('info', `[${sessionId}] Session supprimée — pas de redémarrage automatique`);
         return;
     }
-    // Aucune vérification d'instance/lock ici : le dossier local de la session
-    // (data/sessions/<id>) suffit pour démarrer, même si un ancien service est
-    // encore enregistré comme propriétaire du verrou dans Mongo.
+    // Le verrou Mongo doit être détenu avant toute création de socket.
     const existing = sessions.get(sessionId);
     if (existing?.sock && (existing.connection === 'open' || existing.connection === 'connecting')) { 
         addLog('warn',`Session ${sessionId} ignorée : ${existing.connection}`); 
@@ -699,7 +710,10 @@ async function startSession(sessionId, phoneNumber = null) {
     // Le dossier est résolu à chaque écriture : si la session est renommée après
     // connexion (sess_xxx → numéro), les creds suivent le nouveau dossier au lieu
     // d'échouer en ENOENT sur l'ancien dossier supprimé.
-    const { state: auth, saveCreds: _saveCreds } = await useDynamicMultiFileAuthState(() => state.authPath || authPath);
+    const { state: auth, saveCreds: _saveCreds } = await useDynamicMultiFileAuthState(
+        () => state.authPath || authPath,
+        () => scheduleAtlasBackup(state)
+    );
     const saveCreds = async () => {
         try { fse.ensureDirSync(state.authPath); } catch {}
         return _saveCreds();

@@ -14,7 +14,8 @@
  * change, les écritures suivent automatiquement le nouveau dossier.
  */
 
-import { mkdir, readFile, stat, unlink, writeFile } from 'fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
+import { randomUUID } from 'crypto';
 import { join } from 'path';
 import { BufferJSON, initAuthCreds, proto } from '@whiskeysockets/baileys';
 
@@ -41,8 +42,9 @@ function fixFileName(file) {
 /**
  * @param {string | (() => string)} folderOrGetter Dossier courant, ou fonction
  *        renvoyant le dossier courant (appelée à chaque opération).
+ * @param {() => void | Promise<void>} onKeysChanged Callback après persistance des clés.
  */
-export async function useDynamicMultiFileAuthState(folderOrGetter) {
+export async function useDynamicMultiFileAuthState(folderOrGetter, onKeysChanged) {
     const getFolder = typeof folderOrGetter === 'function'
         ? folderOrGetter
         : () => folderOrGetter;
@@ -51,7 +53,15 @@ export async function useDynamicMultiFileAuthState(folderOrGetter) {
         const folder = getFolder();
         await mkdir(folder, { recursive: true });
         const filePath = join(folder, fixFileName(file));
-        return queueFile(filePath, () => writeFile(filePath, JSON.stringify(data, BufferJSON.replacer)));
+        return queueFile(filePath, async () => {
+            const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+            try {
+                await writeFile(tempPath, JSON.stringify(data, BufferJSON.replacer));
+                await rename(tempPath, filePath);
+            } finally {
+                await unlink(tempPath).catch(() => {});
+            }
+        });
     };
 
     const readData = async (file) => {
@@ -111,6 +121,7 @@ export async function useDynamicMultiFileAuthState(folderOrGetter) {
                         }
                     }
                     await Promise.all(tasks);
+                    await onKeysChanged?.();
                 },
             },
         },
