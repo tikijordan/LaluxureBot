@@ -19,6 +19,7 @@ import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import qrcodeterminal from 'qrcode-terminal';
 import NodeCache from 'node-cache';
+import { createKeyedSerialQueue } from './utils/keyedSerialQueue.js';
 dotenv.config();
 process.on('uncaughtException', (err) => {
     const msg = err?.message || String(err);
@@ -174,16 +175,7 @@ setInterval(() => {
 // arrivent cassées). On sérialise donc tous les envois PAR DESTINATAIRE :
 // un seul en vol à la fois pour un même JID, sans bloquer les envois vers
 // d'autres destinataires.
-const sendQueueByJid = new Map(); // jid → Promise (dernier envoi en file pour ce JID)
-function queueSend(jid, task) {
-    const prev = sendQueueByJid.get(jid) || Promise.resolve();
-    const next = prev.catch(() => {}).then(task);
-    sendQueueByJid.set(jid, next);
-    next.finally(() => {
-        if (sendQueueByJid.get(jid) === next) sendQueueByJid.delete(jid);
-    });
-    return next;
-}
+const queueSend = createKeyedSerialQueue(); // un seul envoi à la fois par destinataire
 
 // RETIRÉ : assertSessions est rejeté par WhatsApp et ne répare pas les envois.
 async function ensureFreshSession() { /* conservé pour compatibilité des appels existants */ }
@@ -390,6 +382,8 @@ function restartSocket(state, { reason = 'inconnu', delayMs = 2000 } = {}) {
     state.restarting = true;
     state.lastRestartReason = reason;
     state.lastRestartAt = Date.now();
+    state.lastPing = null;
+    state.pingFailures = 0;
     addLog('warn', `[${state.id}] Redémarrage du socket (${reason}) — identifiants conservés`);
     clearReconnectTimer(state.id);
     if (state.pingInterval) { clearInterval(state.pingInterval); state.pingInterval = null; }
@@ -1085,6 +1079,8 @@ async function startSession(sessionId, phoneNumber = null) {
             state.lastEventAt      = Date.now();
             state.restarting       = false;
             state.needsRepair      = false;
+            state.pingFailures     = 0;
+            state.lastPing         = null;
             // FIX : ne plus remettre le backoff à 3s ici inconditionnellement —
             // voir getNextBackoffMs (STABLE_UPTIME_MS) pour pourquoi.
             ensureSingleActiveSocketForNumber(num, state.id, sock);
@@ -1149,11 +1145,34 @@ async function startSession(sessionId, phoneNumber = null) {
             } catch {}
             await backupIfDue(state, num).catch(e => addLog('warn', `[MongoDB] saveSession: ${e.message}`));
             if (state.pingInterval) clearInterval(state.pingInterval);
+            let pingInFlight = false;
             state.pingInterval = setInterval(async () => {
-                try { await sock.sendPresenceUpdate('available'); state.lastPing = new Date().toISOString(); } catch {}
+                if (!isCurrentSocket(state, sock) || pingInFlight) return;
+                pingInFlight = true;
+                let timeout;
+                try {
+                    await Promise.race([
+                        sock.sendPresenceUpdate('available'),
+                        new Promise((_, reject) => {
+                            timeout = setTimeout(() => reject(new Error('délai de réponse dépassé')), 45_000);
+                            timeout.unref?.();
+                        }),
+                    ]);
+                    state.lastPing = new Date().toISOString();
+                    state.pingFailures = 0;
+                } catch (error) {
+                    state.pingFailures = (state.pingFailures || 0) + 1;
+                    addLog('warn', `[${state.id}] Vérification WhatsApp échouée (${state.pingFailures}/3): ${error.message}`);
+                    if (state.pingFailures >= 3) {
+                        restartSocket(state, { reason: 'heartbeat WhatsApp sans réponse', delayMs: 2000 });
+                    }
+                } finally {
+                    clearTimeout(timeout);
+                    pingInFlight = false;
+                }
             }, 30_000);
-            // (Plus de « health check » local : la surveillance du flux entrant est
-            // centralisée dans le watchdog, qui ne coupe jamais la session.)
+            // Après trois heartbeats sans réponse, restartSocket renouvelle le flux
+            // entrant en conservant les identifiants de session.
         }
 
         if (connection === 'close') {
@@ -2017,6 +2036,9 @@ button:hover{background:#1fb858}
             lastActivity: s.lastActivity,
             silentSeconds: s.lastEventAt ? Math.round((Date.now() - s.lastEventAt) / 1000) : null,
             cipherCount: s.cipherCount || 0,
+            lastPing: s.lastPing || null,
+            pingFailures: s.pingFailures || 0,
+            lastRestartReason: s.lastRestartReason || null,
             needsRepair: !!s.needsRepair,
         }));
 
@@ -2048,6 +2070,9 @@ button:hover{background:#1fb858}
             silentSeconds: s.lastEventAt ? Math.round((Date.now() - s.lastEventAt)/1000) : null,
             cipherCount: s.cipherCount || 0,
             stallRestarts: s.stallRestarts || 0,
+            lastPing: s.lastPing || null,
+            pingFailures: s.pingFailures || 0,
+            lastRestartReason: s.lastRestartReason || null,
             needsRepair: !!s.needsRepair,
         }));
 
