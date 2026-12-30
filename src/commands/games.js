@@ -21,6 +21,7 @@
 import axios from 'axios';
 import { formatGameLeaderboard, recordGameScore } from '../utils/gameScores.js';
 import { generateQuizQuestion } from '../utils/quiz.js';
+import { getNextWordleHint, scoreWordleGuess, WORDLE_WORDS } from '../utils/wordle.js';
 
 // ── État global des jeux ────────────────────────────────────
 if (!global.triviaGames)     global.triviaGames     = new Map(); // groupId → game
@@ -54,12 +55,6 @@ async function callAI(prompt) {
   }
   return null;
 }
-
-const WORDLE_WORDS = [
-  'CHIEN','MAISON','SOLEIL','FLEUR','PLUIE','ARBRE','OCEAN','MONDE','BAGUE','LIVRE',
-  'TABLE','CHAISE','PORTE','FENETRE','NUAGE','ETOILE','LUNE','FROID','CHAUD','VILLE',
-  'PAIX','AMOUR','JOIE','RIRE','DANSE','MUSIC','SPORT','ECOLE','ELEVE','PROF',
-];
 
 export async function handleTriviaAnswer({ sock, from, sender, senderNumber, answer }) {
   const game = global.triviaGames.get(from);
@@ -181,7 +176,7 @@ export default {
     execute: async ({ sock, from, sender, senderNumber, args, text }) => {
       const action = args[0]?.toUpperCase();
 
-      if (action === 'STOP' || action === 'QUIT') {
+      if (['STOP', 'QUIT', 'ABANDONNER'].includes(action)) {
         global.wordleGames.delete(sender);
         await sock.sendMessage(from, { text: '🟩 Partie Wordle abandonnée.' });
         return;
@@ -192,29 +187,45 @@ export default {
         return;
       }
 
-      // Si le joueur a déjà une partie en cours et envoie une tentative
-      if (global.wordleGames.has(sender) && action?.length === global.wordleGames.get(sender).word.length && /^[A-Z]+$/.test(action)) {
+      if (['INDICE', 'HINT'].includes(action)) {
         const game = global.wordleGames.get(sender);
+        if (!game) {
+          await sock.sendMessage(from, { text: 'ℹ️ Aucune partie Wordle en cours. Envoie !wordle pour commencer.' });
+          return;
+        }
+        const hint = getNextWordleHint(game);
+        if (!hint) {
+          await sock.sendMessage(from, { text: '💡 Tu as déjà utilisé les 3 indices de cette partie.' });
+        } else {
+          await sock.sendMessage(from, { text: `💡 *Indice ${game.hintsUsed}/3 :* ${hint}` });
+        }
+        return;
+      }
+
+      if (action === 'NEW') global.wordleGames.delete(sender);
+      const activeGame = global.wordleGames.get(sender);
+
+      if (activeGame && action !== 'NEW') {
+        const game = activeGame;
+        if (!action) {
+          await sock.sendMessage(from, {
+            text: `🟩 Partie en cours : mot de ${game.word.length} lettres, ${6 - game.attempts} essai(s) restant(s).\nEnvoie un mot ou !wordle indice.`,
+          });
+          return;
+        }
+        if (!/^[A-Z]+$/.test(action)) {
+          await sock.sendMessage(from, { text: '❌ Entre un mot en lettres A-Z, ou utilise !wordle indice.' });
+          return;
+        }
+        if (action.length !== game.word.length) {
+          await sock.sendMessage(from, { text: `❌ Il faut proposer exactement ${game.word.length} lettres. Ta partie est conservée.` });
+          return;
+        }
         if (game.attempts >= 6) { await sock.sendMessage(from, { text: '❌ Partie terminée. !wordle new pour recommencer.' }); return; }
 
         const guess = action;
         const word = game.word;
-        const wordArr = word.split('');
-        const guessArr = guess.split('');
-        const used = new Array(word.length).fill(false);
-
-        // Vérifier les lettres exactes (🟩)
-        const marks = new Array(word.length).fill('⬜');
-        guessArr.forEach((l, i) => {
-          if (l === wordArr[i]) { marks[i] = '🟩'; used[i] = true; }
-        });
-        // Vérifier les lettres présentes (🟨)
-        guessArr.forEach((l, i) => {
-          if (marks[i] !== '🟩') {
-            const idx = wordArr.findIndex((c, j) => c === l && !used[j]);
-            if (idx !== -1) { marks[i] = '🟨'; used[idx] = true; }
-          }
-        });
+        const marks = scoreWordleGuess(word, guess);
 
         game.attempts++;
         game.history.push({ guess, marks });
@@ -238,16 +249,24 @@ export default {
       }
 
       // Démarrer une nouvelle partie
-      const word = WORDLE_WORDS[Math.floor(Math.random() * WORDLE_WORDS.length)];
-      global.wordleGames.set(sender, { word, attempts: 0, history: [] });
+      const entry = WORDLE_WORDS[Math.floor(Math.random() * WORDLE_WORDS.length)];
+      global.wordleGames.set(sender, {
+        word: entry.word,
+        hints: entry.hints,
+        hintsUsed: 0,
+        attempts: 0,
+        history: [],
+      });
 
       await sock.sendMessage(from, {
         text: `🟩 *WORDLE*\n${'═'.repeat(22)}\n\n` +
-          `Devine le mot de *${word.length} lettres* en *6 essais* !\n\n` +
+          `Devine le mot de *${entry.word.length} lettres* en *6 essais* !\n\n` +
           `🟩 = Bonne lettre, bonne place\n` +
           `🟨 = Bonne lettre, mauvaise place\n` +
           `⬜ = Lettre absente\n\n` +
-          `Envoie un mot de ${word.length} lettres en majuscules avec !wordle [MOT].\n\n_!wordle STOP pour abandonner_`,
+          `Envoie !wordle [MOT] avec ${entry.word.length} lettres.\n` +
+          `!wordle indice donne jusqu'à 3 indices sans consommer d'essai.\n\n` +
+          `_!wordle new pour recommencer | !wordle stop pour abandonner_`,
       });
     },
   },

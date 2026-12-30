@@ -31,11 +31,33 @@ async function requestGemini(prompt, key) {
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${key}`,
     {
       contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 1, maxOutputTokens: 512, responseMimeType: 'application/json' },
+      generationConfig: {
+        temperature: 1,
+        maxOutputTokens: 512,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            question: { type: 'STRING' },
+            options: { type: 'ARRAY', items: { type: 'STRING' } },
+            answer: { type: 'STRING' },
+          },
+          required: ['question', 'options', 'answer'],
+        },
+      },
     },
     { timeout: 15000 }
   );
-  return response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const parts = response.data?.candidates?.flatMap(candidate => candidate.content?.parts || []) || [];
+  const texts = parts.map(part => part.text).filter(text => typeof text === 'string' && text.trim());
+  const jsonText = texts.find(text => text.includes('"question"') && text.includes('"options"'));
+  if (jsonText) return jsonText;
+  if (texts.length) return texts.join('\n');
+
+  const reason = response.data?.promptFeedback?.blockReason
+    || response.data?.candidates?.[0]?.finishReason
+    || 'réponse vide';
+  throw new Error(`Gemini n'a pas retourné de texte (${reason})`);
 }
 
 async function requestGroq(prompt, key) {
@@ -56,10 +78,34 @@ async function requestGroq(prompt, key) {
   return response.data?.choices?.[0]?.message?.content;
 }
 
-export async function generateQuizQuestion() {
-  const geminiKey = process.env.GEMINI_API_KEY_1 || process.env.GEMINI_API_KEY_5;
-  const groqKey = process.env.GROQ_API_KEY_1 || process.env.GROQ_API_KEY_5;
-  if (!geminiKey && !groqKey) throw new Error('Aucune clé IA configurée pour générer le quiz');
+function getApiKeys(env, name) {
+  return [...new Set([
+    ...[1, 2, 3, 4, 5].map(index => env[`${name}_${index}`]),
+    env[name],
+  ].map(key => typeof key === 'string' ? key.trim() : '').filter(Boolean))];
+}
+
+function providerError(error) {
+  const status = error?.response?.status;
+  if (status === 401) return 'clé API refusée (HTTP 401)';
+  if (status === 403) return 'accès refusé par le fournisseur (HTTP 403)';
+  if (status === 429) return 'quota ou limite de requêtes atteint (HTTP 429)';
+  if (status) return `erreur HTTP ${status}`;
+  return error?.message || 'réponse invalide';
+}
+
+export async function generateQuizQuestion({
+  env = process.env,
+  geminiRequest = requestGemini,
+  groqRequest = requestGroq,
+} = {}) {
+  const providers = [
+    { name: 'Gemini', keys: getApiKeys(env, 'GEMINI_API_KEY'), request: geminiRequest },
+    { name: 'Groq', keys: getApiKeys(env, 'GROQ_API_KEY'), request: groqRequest },
+  ];
+  if (!providers.some(provider => provider.keys.length)) {
+    throw new Error('Aucune clé IA configurée pour générer le quiz');
+  }
 
   const topic = TOPICS[randomInt(TOPICS.length)];
   const prompt = `Génère une question de quiz originale en français sur le thème « ${topic} ».
@@ -67,30 +113,23 @@ Ne révèle pas la réponse dans la formulation de la question et n'ajoute aucun
 Fournis exactement quatre choix distincts et une seule réponse correcte.
 Réponds uniquement en JSON avec ce schéma:
 {"question":"...","options":["...","...","...","..."],"answer":"..."}
-La valeur de answer doit correspondre exactement à l'un des quatre choix.`;
-  let lastError;
+La valeur de answer doit correspondre exactement à l'un des quatre choix.
+Respecte exactement les noms de propriétés question, options et answer.`;
+  const errors = [];
 
-  if (geminiKey) {
-    try {
-      const generated = validateQuizResponse(await requestGemini(prompt, geminiKey));
-      const shuffled = shuffleOptions(generated.options, generated.correctIndex);
-      return { question: generated.question, ...shuffled };
-    } catch (error) {
-      lastError = error;
-      console.warn(`[Quiz] Gemini indisponible ou réponse invalide: ${error.message}`);
+  for (const provider of providers) {
+    for (const [index, key] of provider.keys.entries()) {
+      try {
+        const generated = validateQuizResponse(await provider.request(prompt, key));
+        const shuffled = shuffleOptions(generated.options, generated.correctIndex);
+        return { question: generated.question, ...shuffled };
+      } catch (error) {
+        const detail = providerError(error);
+        errors.push(`${provider.name}: ${detail}`);
+        console.warn(`[Quiz] ${provider.name} indisponible (${index + 1}/${provider.keys.length}): ${detail}`);
+      }
     }
   }
 
-  if (groqKey) {
-    try {
-      const generated = validateQuizResponse(await requestGroq(prompt, groqKey));
-      const shuffled = shuffleOptions(generated.options, generated.correctIndex);
-      return { question: generated.question, ...shuffled };
-    } catch (error) {
-      lastError = error;
-      console.warn(`[Quiz] Groq indisponible ou réponse invalide: ${error.message}`);
-    }
-  }
-
-  throw new Error(`Impossible de générer une question IA${lastError ? `: ${lastError.message}` : ''}`);
+  throw new Error(`Impossible de générer une question IA: ${errors.join('; ')}`);
 }

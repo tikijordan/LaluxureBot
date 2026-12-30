@@ -49,7 +49,7 @@ ${P}math — Défi de calcul mental rapide
 ${P}rpg — Mini RPG textuel généré par IA
 ${P}scramble — Reconstituer un mot mélangé
 ${P}trivia — Quiz IA multijoueur dans le groupe
-${P}wordle — Devine le mot en 6 essais
+${P}wordle — Devine le mot en 6 essais | ${P}wordle indice — Jusqu'à 3 indices
 ${P}leaderboard <quiz|trivia|wordle|akinator|battle|hangman|math|scramble|rpg|rps> — Classement par jeu
 
 📷 *MÉDIAS & IMAGES*
