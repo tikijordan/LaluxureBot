@@ -55,13 +55,16 @@ function extractMedia(message) {
  * déclencheurs sans préfixe (réaction, texte "vo"/"jolie") — jamais de
  * logique d'extraction dupliquée ailleurs.
  */
-export async function runViewOnceExtraction({ sock, msg, quotedMessage, sendTo, senderNumber, isGroup, from, senderJid, owner }) {
-  if (!quotedMessage) {
+export async function runViewOnceExtraction({ sock, msg, quotedMessage, stanzaId, sendTo, senderNumber, isGroup, from, senderJid, owner }) {
+  const cachedOriginal = stanzaId ? sock.state?.msgCache?.get(stanzaId)?.msg?.message : null;
+  const sourceMessage = cachedOriginal || quotedMessage;
+
+  if (!sourceMessage) {
     await sock.sendMessage(sendTo, { text: '❌ Réponds à un message à vue unique.' });
     return { ok: false, error: 'no-quote' };
   }
 
-  const innerMsg = extractViewOnceInner(quotedMessage) || quotedMessage;
+  const innerMsg = extractViewOnceInner(sourceMessage) || sourceMessage;
   const vct = getContentType(innerMsg);
   if (!vct || !/^(image|video|audio)Message$/.test(vct)) {
     await sock.sendMessage(sendTo, { text: '❌ Ce message ne contient pas de média valide (image, vidéo ou audio).' });
@@ -166,10 +169,10 @@ const mediaCommands = {
   vo: {
     description: 'Extrait un média à vue unique.',
     execute: async ({ sock, msg, from, sender, senderNumber, isGroup, owner }) => {
-      const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+      const contextInfo = msg.message?.extendedTextMessage?.contextInfo || {};
       const sendTo = isGroup ? sender : from;
       await runViewOnceExtraction({
-        sock, msg, quotedMessage: quoted, sendTo,
+        sock, msg, quotedMessage: contextInfo.quotedMessage, stanzaId: contextInfo.stanzaId, sendTo,
         senderNumber, isGroup, from, senderJid: sender, owner,
       });
     },

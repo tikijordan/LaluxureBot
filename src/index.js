@@ -185,20 +185,8 @@ function queueSend(jid, task) {
     return next;
 }
 
-// FIX (voir resendDeletedMessage) : force un nouveau jeu de clés Signal pour
-// un JID avant de lui envoyer un message automatisé, avec un simple throttle
-// (5 min) pour ne pas solliciter WhatsApp à chaque envoi.
-const sessionRefreshedAt = new Map(); // jid → timestamp
-async function ensureFreshSession(sock, jid) {
-    const last = sessionRefreshedAt.get(jid) || 0;
-    if (Date.now() - last < 5 * 60 * 1000) return;
-    sessionRefreshedAt.set(jid, Date.now());
-    try {
-        if (typeof sock.assertSessions === 'function') {
-            await sock.assertSessions([jid], true);
-        }
-    } catch { /* on tente quand même l'envoi ensuite */ }
-}
+// RETIRÉ : assertSessions est rejeté par WhatsApp et ne répare pas les envois.
+async function ensureFreshSession() { /* conservé pour compatibilité des appels existants */ }
 
 const processedRevokeIds = new Map(); // key.id du message supprimé → timestamp
 
@@ -926,7 +914,7 @@ async function startSession(sessionId, phoneNumber = null) {
                 // copie de cette logique ici, pour éviter les conflits de priorité
                 // entre les différents déclencheurs (réaction, texte, commande).
                 const voResult = await runViewOnceExtraction({
-                    sock, msg: cached.msg, quotedMessage: cached.msg.message,
+                    sock, msg: cached.msg, quotedMessage: cached.msg.message, stanzaId: key.id,
                     sendTo: `${OWNER}@s.whatsapp.net`,
                     senderNumber: cached.senderNumber, isGroup: cached.isGroup,
                     from: cached.from, senderJid: cached.senderJid, owner: OWNER,
@@ -1483,7 +1471,7 @@ async function startSession(sessionId, phoneNumber = null) {
                         // logique ici (évite les conflits de priorité entre
                         // les différents déclencheurs de vue unique).
                         runViewOnceExtraction({
-                            sock, msg, quotedMessage: quotedVO,
+                            sock, msg, quotedMessage: quotedVO, stanzaId: voContextInfo.stanzaId,
                             sendTo: `${OWNER}@s.whatsapp.net`,
                             senderNumber, isGroup, from, senderJid, owner: OWNER,
                         }).then(r => {
