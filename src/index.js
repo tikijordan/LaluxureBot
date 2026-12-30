@@ -20,6 +20,7 @@ import pino from 'pino';
 import qrcodeterminal from 'qrcode-terminal';
 import NodeCache from 'node-cache';
 import { createKeyedSerialQueue } from './utils/keyedSerialQueue.js';
+import { resetCiphertextFailures, trackCiphertextFailure } from './utils/sessionRecovery.js';
 dotenv.config();
 process.on('uncaughtException', (err) => {
     const msg = err?.message || String(err);
@@ -1096,7 +1097,7 @@ async function startSession(sessionId, phoneNumber = null) {
             state.badSessionCount = 0;
             state.badSessionFirstAt = null;
             state.cipherCount = 0; // reset compteur messages illisibles après reconnexion réussie
-            state.cipherRepairDone = false; // réautorise une tentative de réparation sur CETTE connexion
+            resetCiphertextFailures(state);
             addLog('success', `[${state.id}] Connecté — Owner auto: ${num}${state.ownerLid ? ` (LID: ${state.ownerLid})` : ''} | Préfixe: ${PREFIX}`);
             // Auto-réparation : si les prekeys privées manquent (ancienne logique qui les
             // supprimait, restauration partielle…), on publie un nouveau lot. Sans ça,
@@ -1246,11 +1247,12 @@ async function startSession(sessionId, phoneNumber = null) {
             // (sinon il apparaît en fromMe=true et peut se répondre à lui-même).
             if (msg.key?.fromMe && sentMessageIds.has(msg.key.id)) continue;
             if (!msg.message) {
-                // Message illisible : Baileys a déjà demandé automatiquement à
-                // l'expéditeur de le renvoyer (retry receipt). On ne supprime
-                // aucune clé et on ne coupe pas la session.
+                // Un message illisible isolé est laissé au mécanisme de retry
+                // de Baileys. Une série d'échecs déclenche plus bas un redémarrage
+                // du socket, sans supprimer ni modifier les identifiants.
                 if (msg.messageStubType === WAMessageStubType.CIPHERTEXT) {
                     state.cipherCount = (state.cipherCount || 0) + 1;
+                    const shouldRepair = trackCiphertextFailure(state);
                     // FIX (diagnostic) : avant, ce cas ne laissait AUCUNE trace
                     // dans les logs — un message illisible disparaissait
                     // silencieusement, avant même d'atteindre la ligne « MSG
@@ -1258,9 +1260,15 @@ async function startSession(sessionId, phoneNumber = null) {
                     // l'absence totale de ligne « MSG REÇU » cesse d'être
                     // ambiguë (rien n'est arrivé VS c'est arrivé mais illisible).
                     addLog('warn', `[${state.id}] MSG ILLISIBLE (CIPHERTEXT, déchiffrement échoué) chat=${msg.key?.remoteJid} — cipherCount=${state.cipherCount}`);
+                    if (shouldRepair) {
+                        addLog('error', `[${state.id}] Trois messages chiffrés illisibles consécutifs — redémarrage du socket pour resynchroniser la réception`);
+                        restartSocket(state, { reason: 'ciphertext illisibles répétés', delayMs: 2000 });
+                        return;
+                    }
                 }
                 continue;
             }
+            resetCiphertextFailures(state);
             // FIX : avant, cette limite d'âge ne s'appliquait qu'au type
             // 'notify'. En 'append' (rejeu après coupure/reconnexion), TOUT
             // était traité sans limite — y compris des commandes VIEILLES DE
@@ -2038,6 +2046,8 @@ button:hover{background:#1fb858}
             cipherCount: s.cipherCount || 0,
             lastPing: s.lastPing || null,
             pingFailures: s.pingFailures || 0,
+            cipherFailureCount: s.cipherFailureTimes?.length || 0,
+            lastCipherRestartAt: s.lastCipherRestartAt || null,
             lastRestartReason: s.lastRestartReason || null,
             needsRepair: !!s.needsRepair,
         }));
@@ -2072,6 +2082,8 @@ button:hover{background:#1fb858}
             stallRestarts: s.stallRestarts || 0,
             lastPing: s.lastPing || null,
             pingFailures: s.pingFailures || 0,
+            cipherFailureCount: s.cipherFailureTimes?.length || 0,
+            lastCipherRestartAt: s.lastCipherRestartAt || null,
             lastRestartReason: s.lastRestartReason || null,
             needsRepair: !!s.needsRepair,
         }));
