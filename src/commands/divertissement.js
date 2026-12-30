@@ -19,6 +19,8 @@
 // ============================================================
 
 import axios from 'axios';
+import { formatGameLeaderboard, recordGameScore } from '../utils/gameScores.js';
+import { generateQuizQuestion } from '../utils/quiz.js';
 
 // Blagues locales de secours
 const BLAGUES_FR = [
@@ -58,14 +60,33 @@ const REPONSES_8BALL = [
   '🔴 Très douteux.',
 ];
 
-const QUIZ_QUESTIONS = [
-  { q: 'Quelle est la capitale de la France ?', r: 'Paris', choices: ['Lyon', 'Paris', 'Marseille', 'Bordeaux'] },
-  { q: 'Combien font 7 x 8 ?', r: '56', choices: ['48', '54', '56', '64'] },
-  { q: 'Quel est le plus grand océan du monde ?', r: 'Pacifique', choices: ['Atlantique', 'Indien', 'Arctique', 'Pacifique'] },
-  { q: 'En quelle année l\'homme a-t-il marché sur la Lune ?', r: '1969', choices: ['1965', '1969', '1972', '1975'] },
-  { q: 'Quelle planète est la plus proche du Soleil ?', r: 'Mercure', choices: ['Vénus', 'Mars', 'Mercure', 'Terre'] },
-  { q: 'Combien y a-t-il d\'os dans le corps humain adulte ?', r: '206', choices: ['186', '196', '206', '216'] },
-];
+if (!global.quizGames) global.quizGames = new Map();
+
+export async function handleQuizAnswer({ sock, from, sender, senderNumber, answer }) {
+  const game = global.quizGames.get(from);
+  if (!game) return false;
+
+  const choice = String(answer || '').trim().toUpperCase();
+  if (!['A', 'B', 'C', 'D'].includes(choice)) return false;
+  const playerId = String(senderNumber || sender || '').split('@')[0];
+
+  if (game.answered.has(playerId)) {
+    await sock.sendMessage(from, { text: `⚠️ @${playerId}, tu as déjà répondu.`, mentions: [sender] });
+    return true;
+  }
+
+  game.answered.add(playerId);
+  if (choice === game.correctLetter) {
+    await recordGameScore('quiz', playerId, 1);
+    await sock.sendMessage(from, {
+      text: `✅ *@${playerId}* Bonne réponse ! +1 point 🎉`,
+      mentions: [sender],
+    });
+  } else {
+    await sock.sendMessage(from, { text: `❌ *@${playerId}* Mauvaise réponse !`, mentions: [sender] });
+  }
+  return true;
+}
 
 export default {
   blague: {
@@ -123,17 +144,61 @@ export default {
   },
 
   quiz: {
-    description: 'Jeu de quiz',
-    execute: async ({ sock, from }) => {
-      const q = QUIZ_QUESTIONS[Math.floor(Math.random() * QUIZ_QUESTIONS.length)];
-      const shuffled = q.choices.sort(() => Math.random() - 0.5);
+    description: 'Quiz aléatoire généré par IA',
+    execute: async ({ sock, from, sender, senderNumber, args }) => {
+      const action = args[0]?.toLowerCase();
+      if (['score', 'classement', 'leaderboard'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('quiz') });
+        return;
+      }
+      if (action === 'stop') {
+        global.quizGames.delete(from);
+        await sock.sendMessage(from, { text: '🧠 Quiz arrêté.' });
+        return;
+      }
+      if (['a', 'b', 'c', 'd'].includes(action)) {
+        await handleQuizAnswer({ sock, from, sender, senderNumber, answer: action });
+        return;
+      }
+      if (global.quizGames.has(from) || global.triviaGames?.has(from)) {
+        await sock.sendMessage(from, { text: '⚠️ Un quiz est déjà en cours dans ce chat. Réponds A, B, C ou D.' });
+        return;
+      }
+
+      let generated;
+      try {
+        generated = await generateQuizQuestion();
+      } catch (error) {
+        await sock.sendMessage(from, { text: `❌ Quiz indisponible : ${error.message}` });
+        return;
+      }
+
       const letters = ['A', 'B', 'C', 'D'];
-      const choicesText = shuffled.map((c, i) => `${letters[i]}) ${c}`).join('\n');
-      const correctLetter = letters[shuffled.indexOf(q.r)];
+      const roundId = `${Date.now()}-${Math.random()}`;
+      const game = {
+        question: generated.question,
+        options: generated.options,
+        correctLetter: letters[generated.correctIndex],
+        answer: generated.options[generated.correctIndex],
+        answered: new Set(),
+        roundId,
+      };
+      global.quizGames.set(from, game);
+      const choicesText = game.options.map((option, index) => `${letters[index]}) ${option}`).join('\n');
 
       await sock.sendMessage(from, {
-        text: `🧠 *Quiz Time!*\n\n❓ ${q.q}\n\n${choicesText}\n\n_Réponds avec la lettre (A, B, C ou D)_\n\n||La réponse est: ${correctLetter}) ${q.r}||`,
+        text: `🧠 *Quiz Time!*\n\n❓ ${game.question}\n\n${choicesText}\n\n_Réponds avec A, B, C ou D. Tu as 30 secondes._\n_Classement : !leaderboard quiz_`,
       });
+
+      setTimeout(async () => {
+        const activeGame = global.quizGames.get(from);
+        if (!activeGame || activeGame.roundId !== roundId) return;
+        global.quizGames.delete(from);
+        const leaderboard = await formatGameLeaderboard('quiz');
+        await sock.sendMessage(from, {
+          text: `⏰ Temps écoulé !\n✅ La réponse était : *${activeGame.correctLetter}) ${activeGame.answer}*\n\n${leaderboard}`,
+        }).catch(() => {});
+      }, 30000);
     },
   },
 };

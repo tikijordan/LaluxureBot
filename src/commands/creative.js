@@ -21,6 +21,7 @@
 // ============================================================
 
 import axios from 'axios';
+import { formatGameLeaderboard, recordGameScore } from '../utils/gameScores.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -629,10 +630,15 @@ export default {
 
   rps: {
     description: 'Pierre Feuille Ciseaux contre le bot',
-    execute: async ({ sock, from, args, sender }) => {
+    execute: async ({ sock, from, args, sender, senderNumber }) => {
       const choices = { 'pierre':'🪨', 'feuille':'📄', 'ciseaux':'✂️', 'p':'🪨', 'f':'📄', 'c':'✂️', 'rock':'🪨', 'paper':'📄', 'scissors':'✂️' };
       const normalize = { 'p':'pierre','f':'feuille','c':'ciseaux','rock':'pierre','paper':'feuille','scissors':'ciseaux' };
       const userInput = args[0]?.toLowerCase();
+
+      if (['score', 'classement', 'leaderboard'].includes(userInput)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('rps') });
+        return;
+      }
 
       if (!userInput || !choices[userInput]) {
         await sock.sendMessage(from, { text: '🪨📄✂️ *Pierre Feuille Ciseaux*\n\nUsage: !rps [pierre/feuille/ciseaux]\nOu abréviations: p / f / c' });
@@ -648,13 +654,14 @@ export default {
       if (userChoice === botChoice) { result = 'ÉGALITÉ'; emoji = '🤝'; }
       else if (wins[userChoice] === botChoice) { result = 'GAGNÉ'; emoji = '🎉'; }
       else { result = 'PERDU'; emoji = '😢'; }
+      if (result === 'GAGNÉ') await recordGameScore('rps', senderNumber || sender, 1);
 
       await sock.sendMessage(from, {
         text: `🪨📄✂️ *Pierre Feuille Ciseaux*\n\n` +
           `👤 Toi: ${choices[userChoice]} ${userChoice}\n` +
           `🤖 Bot: ${choices[botChoice]} ${botChoice}\n\n` +
           `${emoji} *${result}!*\n\n` +
-          `${result==='GAGNÉ' ? 'Bravo! Tu as battu le bot 🏆' : result==='PERDU' ? 'Meilleure chance la prochaine fois! 😅' : 'Personne ne gagne cette fois! 🤝'}`,
+          `${result==='GAGNÉ' ? 'Bravo! Tu as battu le bot 🏆 +1 point au classement.' : result==='PERDU' ? 'Meilleure chance la prochaine fois! 😅' : 'Personne ne gagne cette fois! 🤝'}`,
       });
     },
   },

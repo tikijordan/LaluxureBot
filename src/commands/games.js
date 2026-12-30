@@ -19,6 +19,8 @@
 // trivia multijoueur, wordle, akinator, battleship
 // ============================================================
 import axios from 'axios';
+import { formatGameLeaderboard, recordGameScore } from '../utils/gameScores.js';
+import { generateQuizQuestion } from '../utils/quiz.js';
 
 // ── État global des jeux ────────────────────────────────────
 if (!global.triviaGames)     global.triviaGames     = new Map(); // groupId → game
@@ -59,16 +61,33 @@ const WORDLE_WORDS = [
   'PAIX','AMOUR','JOIE','RIRE','DANSE','MUSIC','SPORT','ECOLE','ELEVE','PROF',
 ];
 
-const TRIVIA_FALLBACK = [
-  { q: 'Quelle est la capitale de la France ?', a: 'Paris', opts: ['Londres','Paris','Berlin','Madrid'] },
-  { q: 'Combien font 7 × 8 ?', a: '56', opts: ['48','54','56','63'] },
-  { q: 'Quel est le plus grand océan ?', a: 'Pacifique', opts: ['Atlantique','Pacifique','Indien','Arctique'] },
-  { q: 'En quelle année a eu lieu la Révolution française ?', a: '1789', opts: ['1776','1789','1804','1815'] },
-  { q: 'Quel animal est le symbole de WhatsApp ?', a: 'Aucun', opts: ['Hibou','Chat','Baleine','Aucun'] },
-  { q: 'Combien de continents y a-t-il sur Terre ?', a: '7', opts: ['5','6','7','8'] },
-  { q: 'Quelle est la planète la plus proche du soleil ?', a: 'Mercure', opts: ['Vénus','Mercure','Mars','Terre'] },
-  { q: 'Qui a inventé la téléphone ?', a: 'Alexander Graham Bell', opts: ['Edison','Bell','Tesla','Marconi'] },
-];
+export async function handleTriviaAnswer({ sock, from, sender, senderNumber, answer }) {
+  const game = global.triviaGames.get(from);
+  if (!game) return false;
+
+  const choice = String(answer || '').trim().toUpperCase();
+  if (!['A', 'B', 'C', 'D'].includes(choice)) return false;
+  const playerId = String(senderNumber || sender || '').split('@')[0];
+
+  if (game.answered.has(playerId)) {
+    await sock.sendMessage(from, { text: `⚠️ @${playerId}, tu as déjà répondu.`, mentions: [sender] });
+    return true;
+  }
+
+  const correct = choice === game.correctLetter;
+  game.answered.set(playerId, { sender: playerId, correct });
+  if (correct) {
+    await recordGameScore('trivia', playerId, 1);
+    const timeSec = ((Date.now() - game.startTime) / 1000).toFixed(1);
+    await sock.sendMessage(from, {
+      text: `✅ *@${playerId}* Bonne réponse en *${timeSec}s* ! +1 point 🎉`,
+      mentions: [sender],
+    });
+  } else {
+    await sock.sendMessage(from, { text: `❌ *@${playerId}* Mauvaise réponse !`, mentions: [sender] });
+  }
+  return true;
+}
 
 export default {
 
@@ -77,7 +96,7 @@ export default {
   // ════════════════════════════════════════
   trivia: {
     description: 'Quiz multijoueur dans le groupe',
-    execute: async ({ sock, from, isGroup, args, sender }) => {
+    execute: async ({ sock, from, isGroup, args, sender, senderNumber }) => {
       const action = args[0]?.toLowerCase();
 
       if (action === 'stop') {
@@ -86,66 +105,60 @@ export default {
         return;
       }
 
-      if (action === 'score') {
-        const game = global.triviaGames.get(from);
-        if (!game?.scores || Object.keys(game.scores).length === 0) {
-          await sock.sendMessage(from, { text: '📊 Aucun score enregistré. Lance !trivia d\'abord.' });
-          return;
-        }
-        const sorted = Object.entries(game.scores).sort((a,b) => b[1]-a[1]);
-        let text = `🏆 *Scores Trivia*\n\n`;
-        const medals = ['🥇','🥈','🥉'];
-        sorted.forEach(([num, score], i) => { text += `${medals[i]||`${i+1}.`} ${num}: *${score} pt(s)*\n`; });
-        await sock.sendMessage(from, { text });
+      if (['score', 'classement', 'leaderboard'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('trivia') });
+        return;
+      }
+
+      if (['A', 'B', 'C', 'D'].includes(action?.toUpperCase())) {
+        await handleTriviaAnswer({ sock, from, sender, senderNumber, answer: action });
         return;
       }
 
       if (!isGroup) { await sock.sendMessage(from, { text: '❌ Trivia fonctionne uniquement dans les groupes.' }); return; }
+      if (global.quizGames?.has(from)) {
+        await sock.sendMessage(from, { text: '⚠️ Un autre quiz est déjà en cours dans ce chat.' });
+        return;
+      }
       if (global.triviaGames.has(from)) { await sock.sendMessage(from, { text: '⚠️ Un Trivia est déjà en cours!\n!trivia stop pour l\'arrêter.' }); return; }
 
-      await sock.sendMessage(from, { text: '🎮 *Trivia — Chargement de la question...* 🤔' });
-
-      // Obtenir une question (IA ou fallback)
-      let question, answer, options;
-      const aiResult = await callAI(
-        `Génère une question de culture générale intéressante avec 4 choix de réponse. Réponds UNIQUEMENT en JSON valide:\n{"q":"Question?","a":"Bonne réponse","opts":["Option1","Option2","Bonne réponse","Option4"]}`
-      );
-
+      let generated;
       try {
-        const parsed = JSON.parse(aiResult?.replace(/```json|```/g, '') || '');
-        question = parsed.q; answer = parsed.a; options = parsed.opts;
-      } catch {
-        const fallback = TRIVIA_FALLBACK[Math.floor(Math.random() * TRIVIA_FALLBACK.length)];
-        question = fallback.q; answer = fallback.a; options = fallback.opts;
+        generated = await generateQuizQuestion();
+      } catch (error) {
+        await sock.sendMessage(from, { text: `❌ Quiz indisponible : ${error.message}` });
+        return;
       }
 
-      // Mélanger les options
-      options = options.sort(() => Math.random() - 0.5);
       const letters = ['A','B','C','D'];
-      const correctLetter = letters[options.indexOf(answer)];
-
-      global.triviaGames.set(from, { question, answer, correctLetter, options, scores: global.triviaGames.get(from)?.scores || {}, answered: new Set(), startTime: Date.now() });
+      const { question, options, correctIndex } = generated;
+      const correctLetter = letters[correctIndex];
+      const roundId = `${Date.now()}-${Math.random()}`;
+      global.triviaGames.set(from, {
+        question, answer: options[correctIndex], correctLetter, options,
+        answered: new Map(), startTime: Date.now(), roundId,
+      });
 
       let msg = `🎮 *TRIVIA*\n${'═'.repeat(26)}\n\n❓ *${question}*\n\n`;
       options.forEach((opt, i) => { msg += `${letters[i]}. ${opt}\n`; });
-      msg += `\n⏱️ *30 secondes !* Réponds avec A, B, C ou D`;
+      msg += `\n⏱️ *30 secondes !* Réponds avec A, B, C ou D.\n_Classement : !leaderboard trivia_`;
 
       await sock.sendMessage(from, { text: msg });
 
       // Timer 30s → révéler la réponse
       setTimeout(async () => {
         const game = global.triviaGames.get(from);
-        if (!game) return;
+        if (!game || game.roundId !== roundId) return;
         global.triviaGames.delete(from);
 
-        const winners = [...(game.answered || [])].filter(s => s.correct);
-        let endMsg = `⏰ *Temps écoulé !*\n\n✅ Bonne réponse: *${correctLetter}. ${answer}*\n\n`;
+        const winners = [...game.answered.values()].filter(answered => answered.correct);
+        let endMsg = `⏰ *Temps écoulé !*\n\n✅ Bonne réponse : *${correctLetter}. ${game.answer}*\n\n`;
         if (winners.length > 0) {
-          endMsg += `🏆 *Bonne(s) réponse(s):*\n${winners.map(w => `• ${w.sender} (+1 pt)`).join('\n')}`;
+          endMsg += `🏆 *Bonne(s) réponse(s) :*\n${winners.map(w => `• @${w.sender} (+1 pt)`).join('\n')}`;
         } else {
           endMsg += `😔 Personne n'a trouvé !`;
         }
-        endMsg += `\n\n_!trivia pour jouer encore | !trivia score pour les scores_`;
+        endMsg += `\n\n${await formatGameLeaderboard('trivia')}\n_!trivia pour rejouer_`;
         await sock.sendMessage(from, { text: endMsg }).catch(() => {});
       }, 30000);
     },
@@ -156,37 +169,7 @@ export default {
     description: 'Répondre au trivia en cours (interne)',
     execute: async ({ sock, from, sender, text, senderNumber, isGroup }) => {
       if (!isGroup) return;
-      const game = global.triviaGames.get(from);
-      if (!game) return;
-
-      const answer = text?.trim().toUpperCase();
-      if (!['A','B','C','D'].includes(answer)) return;
-      if (!game.answered) game.answered = new Set();
-
-      // Vérifier si déjà répondu
-      if ([...game.answered].some(a => a.sender === senderNumber)) {
-        await sock.sendMessage(from, { text: `⚠️ @${senderNumber} Tu as déjà répondu !`, mentions: [sender] });
-        return;
-      }
-
-      const isCorrect = answer === game.correctLetter;
-      if (!game.scores) game.scores = {};
-      if (isCorrect) {
-        game.scores[senderNumber] = (game.scores[senderNumber] || 0) + 1;
-        game.answered.add({ sender: senderNumber, correct: true });
-        const timeMs = Date.now() - game.startTime;
-        const timeSec = (timeMs / 1000).toFixed(1);
-        await sock.sendMessage(from, {
-          text: `✅ *@${senderNumber}* Bonne réponse en *${timeSec}s* ! +1 point 🎉`,
-          mentions: [sender],
-        });
-      } else {
-        game.answered.add({ sender: senderNumber, correct: false });
-        await sock.sendMessage(from, {
-          text: `❌ *@${senderNumber}* Mauvaise réponse !`,
-          mentions: [sender],
-        });
-      }
+      await handleTriviaAnswer({ sock, from, sender, senderNumber, answer: text });
     },
   },
 
@@ -195,7 +178,7 @@ export default {
   // ════════════════════════════════════════
   wordle: {
     description: 'Jeu Wordle en WhatsApp — Devine le mot en 6 essais',
-    execute: async ({ sock, from, sender, args, text }) => {
+    execute: async ({ sock, from, sender, senderNumber, args, text }) => {
       const action = args[0]?.toUpperCase();
 
       if (action === 'STOP' || action === 'QUIT') {
@@ -204,20 +187,24 @@ export default {
         return;
       }
 
+      if (['SCORE', 'CLASSEMENT', 'LEADERBOARD'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('wordle') });
+        return;
+      }
+
       // Si le joueur a déjà une partie en cours et envoie une tentative
-      if (global.wordleGames.has(sender) && action?.length === 5 && /^[A-Z]+$/.test(action)) {
+      if (global.wordleGames.has(sender) && action?.length === global.wordleGames.get(sender).word.length && /^[A-Z]+$/.test(action)) {
         const game = global.wordleGames.get(sender);
         if (game.attempts >= 6) { await sock.sendMessage(from, { text: '❌ Partie terminée. !wordle new pour recommencer.' }); return; }
 
         const guess = action;
         const word = game.word;
-        const result = [];
         const wordArr = word.split('');
         const guessArr = guess.split('');
-        const used = new Array(5).fill(false);
+        const used = new Array(word.length).fill(false);
 
         // Vérifier les lettres exactes (🟩)
-        const marks = new Array(5).fill('⬜');
+        const marks = new Array(word.length).fill('⬜');
         guessArr.forEach((l, i) => {
           if (l === wordArr[i]) { marks[i] = '🟩'; used[i] = true; }
         });
@@ -236,7 +223,9 @@ export default {
         game.history.forEach(h => { msg += `${h.marks.join('')} ${h.guess}\n`; });
 
         if (guess === word) {
+          await recordGameScore('wordle', senderNumber || sender, Math.max(1, 7 - game.attempts));
           msg += `\n🎉 *BRAVO !* Tu as trouvé en ${game.attempts} essai(s) !`;
+          msg += `\n🏆 +${Math.max(1, 7 - game.attempts)} point(s) au classement Wordle.`;
           global.wordleGames.delete(sender);
         } else if (game.attempts >= 6) {
           msg += `\n😔 *Perdu !* Le mot était: *${word}*\n!wordle pour rejouer`;
@@ -258,7 +247,7 @@ export default {
           `🟩 = Bonne lettre, bonne place\n` +
           `🟨 = Bonne lettre, mauvaise place\n` +
           `⬜ = Lettre absente\n\n` +
-          `Envoie ton premier mot (${word.length} lettres en majuscules):\nEx: !wordle CHIEN\n\n_!wordle STOP pour abandonner_`,
+          `Envoie un mot de ${word.length} lettres en majuscules avec !wordle [MOT].\n\n_!wordle STOP pour abandonner_`,
       });
     },
   },
@@ -268,12 +257,30 @@ export default {
   // ════════════════════════════════════════
   akinator: {
     description: 'Jeu Akinator — L\'IA devine ton personnage',
-    execute: async ({ sock, from, sender, args, text }) => {
+    execute: async ({ sock, from, sender, senderNumber, args, text }) => {
       const action = args[0]?.toLowerCase();
+
+      if (['score', 'classement', 'leaderboard'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('akinator') });
+        return;
+      }
 
       if (action === 'stop') {
         global.akinatorGames.delete(sender);
         await sock.sendMessage(from, { text: '🧞 Partie Akinator abandonnée.' });
+        return;
+      }
+
+      const activeGame = global.akinatorGames.get(sender);
+      if (activeGame?.awaitingConfirmation && ['oui', 'o', 'yes', 'non', 'n', 'no'].includes(action)) {
+        const wasCorrect = ['oui', 'o', 'yes'].includes(action);
+        if (wasCorrect) await recordGameScore('akinator', senderNumber || sender, 1);
+        global.akinatorGames.delete(sender);
+        await sock.sendMessage(from, {
+          text: wasCorrect
+            ? `🎉 J'ai trouvé ! +1 point au classement Akinator.\n_!leaderboard akinator_`
+            : `😅 Bien joué, tu m'as eu ! La prochaine fois !\n_!akinator pour rejouer_`,
+        });
         return;
       }
 
@@ -293,9 +300,10 @@ export default {
 
           if (guess?.startsWith('GUESS:') || game.questionCount >= 15) {
             const character = guess?.replace('GUESS:', '').trim() || 'Inconnu';
-            global.akinatorGames.delete(sender);
+            game.awaitingConfirmation = true;
+            game.guessedCharacter = character;
             await sock.sendMessage(from, {
-              text: `🧞 *Je pense que c'est...*\n\n🎯 *${character}* !\n\nAi-je raison ? 😄\n\n_!akinator pour rejouer_`,
+              text: `🧞 *Je pense que c'est...*\n\n🎯 *${character}* !\n\nAi-je raison ? Réponds avec !akinator oui ou !akinator non. 😄`,
             });
             return;
           }
@@ -303,7 +311,7 @@ export default {
           if (guess?.startsWith('QUESTION:')) {
             game.currentQ = guess.replace('QUESTION:', '').trim();
             await sock.sendMessage(from, {
-              text: `🧞 *Question ${game.questionCount + 1}:*\n\n❓ ${game.currentQ}\n\n_Réponds: oui / non_`,
+              text: `🧞 *Question ${game.questionCount + 1}:*\n\n❓ ${game.currentQ}\n\n_Réponds avec !akinator oui ou !akinator non_`,
             });
             return;
           }
@@ -315,7 +323,7 @@ export default {
         );
         game.currentQ = nextQ || 'Est-ce un personnage de fiction ?';
         await sock.sendMessage(from, {
-          text: `🧞 *Question ${game.questionCount + 1}:*\n\n❓ ${game.currentQ}\n\n_Réponds: oui / non | !akinator stop pour arrêter_`,
+          text: `🧞 *Question ${game.questionCount + 1}:*\n\n❓ ${game.currentQ}\n\n_Réponds avec !akinator oui ou !akinator non | !akinator stop pour arrêter_`,
         });
         return;
       }
@@ -330,7 +338,7 @@ export default {
         text: `🧞 *AKINATOR*\n${'═'.repeat(22)}\n\n` +
           `Pense à un *personnage, animal ou objet*.\n` +
           `Je vais essayer de le deviner avec des questions oui/non !\n\n` +
-          `❓ *${firstQ}*\n\n_Réponds: oui / non | !akinator stop pour arrêter_`,
+        `❓ *${firstQ}*\n\n_Réponds avec !akinator oui ou !akinator non | !akinator stop pour arrêter_`,
       });
     },
   },
@@ -340,8 +348,12 @@ export default {
   // ════════════════════════════════════════
   battle: {
     description: 'Duel aléatoire entre deux membres',
-    execute: async ({ sock, from, msg, isGroup, args }) => {
+    execute: async ({ sock, from, msg, isGroup, args, senderNumber }) => {
       if (!isGroup) { await sock.sendMessage(from, { text: '❌ Uniquement dans les groupes.' }); return; }
+      if (['score', 'classement', 'leaderboard'].includes(args[0]?.toLowerCase())) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('battle') });
+        return;
+      }
       const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
       if (mentioned.length < 1) { await sock.sendMessage(from, { text: '⚔️ Usage: !battle @membre\nEx: !battle @Jean' }); return; }
 
@@ -373,7 +385,10 @@ export default {
       }
 
       const winner = s1.hp > s2.hp ? n1 : n2;
+      const winnerId = s1.hp > s2.hp ? senderNumber || p1.split('@')[0] : p2.split('@')[0];
+      await recordGameScore('battle', winnerId, 1);
       log += `\n${'━'.repeat(24)}\n🏆 *VAINQUEUR: @${winner}* 🎉`;
+      log += `\n🏆 +1 point au classement Battle.`;
 
       await sock.sendMessage(from, { text: log, mentions: [p1, p2] });
     },

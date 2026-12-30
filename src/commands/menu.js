@@ -26,7 +26,7 @@ ${P}blague — Blague aléatoire
 ${P}citation — Citation inspirante
 ${P}meteo [ville] — Météo
 ${P}news — Actualités
-${P}quiz — Jeu de quiz
+${P}quiz — Quiz aléatoire généré par IA, réponse A/B/C/D
 ${P}8ball [question] — Boule magique
 ${P}rps [pierre/feuille/ciseaux] — Jeu contre le bot
 ${P}ship @m1 @m2 — Compatibilité amoureuse 💕
@@ -48,8 +48,9 @@ ${P}hangman — Jeu du Pendu
 ${P}math — Défi de calcul mental rapide
 ${P}rpg — Mini RPG textuel généré par IA
 ${P}scramble — Reconstituer un mot mélangé
-${P}trivia — Quiz multijoueur dans le groupe
+${P}trivia — Quiz IA multijoueur dans le groupe
 ${P}wordle — Devine le mot en 6 essais
+${P}leaderboard <quiz|trivia|wordle|akinator|battle|hangman|math|scramble|rpg|rps> — Classement par jeu
 
 📷 *MÉDIAS & IMAGES*
 ${P}imagine [style?] [texte] — Génération image IA avancée
@@ -209,7 +210,7 @@ ${P}autobackup [heures] — Backup automatique
 
 🎮 *ENGAGEMENT*
 ${P}vote [question] — Vote oui/non
-${P}leaderboard — Classement membres actifs
+${P}leaderboard — Activité du groupe | ${P}leaderboard quiz (ou trivia, wordle, akinator, battle, hangman, math, scramble, rpg, rps) — Classement d'un jeu
 ${P}challenge now — Défi immédiat
 ${P}challenge auto — Défi quotidien
 ${P}agenda — Événements à venir

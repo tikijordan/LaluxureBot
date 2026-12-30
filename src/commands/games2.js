@@ -19,6 +19,7 @@
 // hangman, math challenge, scramble, rpg
 // ============================================================
 import axios from 'axios';
+import { formatGameLeaderboard, recordGameScore } from '../utils/gameScores.js';
 
 if (!global.hangmanGames) global.hangmanGames = new Map();
 if (!global.mathChallenges) global.mathChallenges = new Map();
@@ -31,7 +32,7 @@ const HANGMAN_WORDS = [
   'ELEPHANT','GIRAFE','PAPILLON','DAUPHIN','CROCODILE',
   'FOOTBALL','BASKETBALL','NATATION','VOLLEYBALL','ATHLETISME',
   'AVENTURE','MYSTERE','TRESOR','FANTOME','DRAGON',
-  'CHOCOLAT','MANGUE','ANANAS','PAPAYE','NOIX DE COCO',
+  'CHOCOLAT','MANGUE','ANANAS','PAPAYE',
 ];
 
 const HANGMAN_STAGES = [
@@ -76,8 +77,13 @@ export default {
   // ════════════════════════════════════════
   hangman: {
     description: 'Jeu du Pendu en WhatsApp',
-    execute: async ({ sock, from, sender, args, text }) => {
+    execute: async ({ sock, from, sender, senderNumber, args, text }) => {
       const guess = args[0]?.toUpperCase();
+
+      if (['SCORE', 'CLASSEMENT', 'LEADERBOARD'].includes(guess)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('hangman') });
+        return;
+      }
 
       // Nouvelle partie
       if (!global.hangmanGames.has(sender) || guess === 'NEW') {
@@ -124,7 +130,9 @@ export default {
       msg += `🔤 Lettres essayées: ${usedLetters || 'aucune'}\n\n`;
 
       if (won) {
+        await recordGameScore('hangman', senderNumber || sender, 1);
         msg += `🎉 *BRAVO ! Tu as trouvé: ${game.word}*`;
+        msg += `\n🏆 +1 point au classement Pendu.`;
         global.hangmanGames.delete(sender);
       } else if (lost) {
         msg += `💀 *PERDU ! Le mot était: ${game.word}*\n!hangman new pour rejouer`;
@@ -142,12 +150,16 @@ export default {
   // ════════════════════════════════════════
   math: {
     description: 'Défi de calcul mental rapide',
-    execute: async ({ sock, from, sender, args, isGroup }) => {
+    execute: async ({ sock, from, sender, senderNumber, args, isGroup }) => {
       const action = args[0]?.toLowerCase();
 
       // Réponse à un défi en cours
       if (global.mathChallenges.has(from) && args[0]?.trim() && !isNaN(parseFloat(args[0]))) {
         const challenge = global.mathChallenges.get(from);
+        if (!challenge.startTime) {
+          await sock.sendMessage(from, { text: '⏰ Ce défi est terminé. Lance !math pour en démarrer un autre.' });
+          return;
+        }
         if (challenge.answered?.has(sender)) {
           await sock.sendMessage(from, { text: `⚠️ Tu as déjà répondu !` });
           return;
@@ -164,6 +176,7 @@ export default {
         if (isCorrect) {
           const pts = Math.max(1, Math.floor(10 - timeMs/1000));
           challenge.scores[sender] = (challenge.scores[sender]||0) + pts;
+          await recordGameScore('math', senderNumber || sender, pts);
           await sock.sendMessage(from, {
             text: `✅ *@${sender.split('@')[0]}* Bonne réponse en *${timeSec}s* ! +${pts} pts 🎉`,
             mentions: [sender],
@@ -178,11 +191,8 @@ export default {
       }
 
       if (action === 'stop') { global.mathChallenges.delete(from); await sock.sendMessage(from, { text: '🛑 Défi arrêté.' }); return; }
-      if (action === 'score') {
-        const c = global.mathChallenges.get(from);
-        if (!c?.scores || Object.keys(c.scores).length === 0) { await sock.sendMessage(from, { text: '📊 Pas de score. Lance !math d\'abord.' }); return; }
-        const sorted = Object.entries(c.scores).sort((a,b)=>b[1]-a[1]);
-        await sock.sendMessage(from, { text: `🏆 *Scores Math*\n\n${sorted.map(([s,p],i)=>`${['🥇','🥈','🥉'][i]||`${i+1}.`} ${s.split('@')[0]}: *${p} pts*`).join('\n')}` });
+      if (['score', 'classement', 'leaderboard'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('math') });
         return;
       }
 
@@ -205,7 +215,8 @@ export default {
       }
 
       const prev = global.mathChallenges.get(from);
-      global.mathChallenges.set(from, { question, answer, startTime:Date.now(), scores:prev?.scores||{}, answered:new Set() });
+      const roundId = `${Date.now()}-${Math.random()}`;
+      global.mathChallenges.set(from, { question, answer, startTime:Date.now(), scores:prev?.scores||{}, answered:new Set(), roundId });
 
       const levelStr = level===1?'🟢 Facile':level===2?'🟡 Moyen':'🔴 Difficile';
       await sock.sendMessage(from, {
@@ -215,7 +226,7 @@ export default {
       // Révéler après 15s si personne n'a répondu correctement
       setTimeout(async () => {
         const c = global.mathChallenges.get(from);
-        if (c && c.startTime && Date.now()-c.startTime >= 14000) {
+        if (c && c.roundId === roundId && c.startTime && Date.now()-c.startTime >= 14000) {
           await sock.sendMessage(from, { text: `⏰ Temps écoulé !\n✅ La réponse était: *${answer}*` }).catch(()=>{});
           if (c) { c.startTime = null; }
         }
@@ -228,16 +239,22 @@ export default {
   // ════════════════════════════════════════
   scramble: {
     description: 'Reconstituer un mot mélangé',
-    execute: async ({ sock, from, sender, args }) => {
+    execute: async ({ sock, from, sender, senderNumber, args }) => {
       const guess = args[0]?.toUpperCase();
+
+      if (['SCORE', 'CLASSEMENT', 'LEADERBOARD'].includes(guess)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('scramble') });
+        return;
+      }
 
       if (global.scrambleGames.has(from) && guess && guess !== 'STOP' && guess !== 'HINT' && guess !== 'NEW') {
         const game = global.scrambleGames.get(from);
         if (guess === game.word) {
           const timeMs = Date.now() - game.startTime;
           global.scrambleGames.delete(from);
+          await recordGameScore('scramble', senderNumber || sender, 1);
           await sock.sendMessage(from, {
-            text: `🎉 *@${sender.split('@')[0]} a trouvé !*\n\n✅ Le mot était: *${game.word}*\n⏱️ En ${(timeMs/1000).toFixed(1)}s\n\n_!scramble pour jouer encore_`,
+            text: `🎉 *@${sender.split('@')[0]} a trouvé !*\n\n✅ Le mot était: *${game.word}*\n⏱️ En ${(timeMs/1000).toFixed(1)}s\n🏆 +1 point au classement Scramble.\n\n_!scramble pour rejouer_`,
             mentions: [sender],
           });
         } else {
@@ -283,8 +300,13 @@ export default {
   // ════════════════════════════════════════
   rpg: {
     description: 'Mini RPG textuel généré par IA',
-    execute: async ({ sock, from, sender, args, text }) => {
+    execute: async ({ sock, from, sender, senderNumber, args, text }) => {
       const action = args[0]?.toLowerCase();
+
+      if (['score', 'classement', 'leaderboard'].includes(action)) {
+        await sock.sendMessage(from, { text: await formatGameLeaderboard('rpg') });
+        return;
+      }
 
       if (action === 'stop' || action === 'quit') {
         global.rpgGames.delete(sender);
@@ -327,7 +349,12 @@ Rends ça épique ! Combats aléatoires, trésors, pièges.`;
         game.hp = Math.min(100, Math.max(0, game.hp + (parsed.hpChange||0)));
         game.gold += parsed.goldChange||0;
         game.location = parsed.newLocation||game.location;
-        if (parsed.levelUp) { game.level++; game.atk+=5; game.def+=3; }
+        if (parsed.levelUp) {
+          game.level++;
+          game.atk += 5;
+          game.def += 3;
+          await recordGameScore('rpg', senderNumber || sender, 5);
+        }
         game.history.push(playerAction);
         if (game.history.length > 5) game.history.shift();
 

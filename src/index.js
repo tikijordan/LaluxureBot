@@ -232,6 +232,8 @@ process.stderr.write = (d, ...a) => { const s=d.toString(); if(NOISE.some(n=>s.i
 const _ce = console.error.bind(console);
 console.error = (...a) => { const s=a.join(' '); if(NOISE.some(n=>s.includes(n))) return; _ce(...a); };
 import { handleCommand } from './handler.js';
+import { handleQuizAnswer } from './commands/divertissement.js';
+import { handleTriviaAnswer } from './commands/games.js';
 // isReplyToAI n'est plus utilisée : la réponse automatique en citant une
 // ancienne réponse IA a été retirée (le chatbot ne se déclenche plus que via !chatbot).
 import { runChatbotTurn, chatbotKey } from './commands/ai2.js';
@@ -1456,6 +1458,15 @@ async function startSession(sessionId, phoneNumber = null) {
                 // Rediriger un DM vers un autre JID (PN vs @lid, self-chat)
                 // provoquait les messages « En attente de ce message… ».
                 const replyTo = from;
+                if (!fromMe && !isCmd && /^[A-D]$/i.test(body.trim())) {
+                    const answerContext = { sock, from, sender: senderJid, senderNumber, answer: body };
+                    const handled = global.quizGames?.has(from)
+                        ? await handleQuizAnswer(answerContext)
+                        : global.triviaGames?.has(from)
+                            ? await handleTriviaAnswer(answerContext)
+                            : false;
+                    if (handled) continue;
+                }
                 // ── Déclencheur SANS préfixe : "vo" / "jolie" (propriétaire
                 // uniquement) ── Répondre juste "vo" ou "jolie" (sans le
                 // préfixe de commande) à un message à vue unique l'extrait et

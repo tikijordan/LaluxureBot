@@ -26,6 +26,7 @@ import { addToWhitelist, removeFromWhitelist, isWhitelisted, getWhitelist } from
 import { log, getLogs, clearLogs } from '../utils/grouplogs.js';
 import { enableCaptcha, disableCaptcha, isCaptchaEnabled, createChallenge } from '../utils/captcha.js';
 import { getGroupStats } from '../utils/groupstats.js';
+import { GAME_LABELS, formatGameLeaderboard } from '../utils/gameScores.js';
 // Statut réel des actions sur les membres (intégré — aucun fichier séparé)
 const GROUP_STATUS_MESSAGES = {
   '400': 'Requête invalide.',
@@ -360,7 +361,21 @@ export default {
   leaderboard: {
     description: 'Classement des membres les plus actifs',
     adminOnly: false,
-    execute: async ({ sock, from, isGroup }) => {
+    execute: async ({ sock, from, isGroup, args }) => {
+      const requestedGame = args?.[0]?.toLowerCase();
+      const gameAliases = { pendu: 'hangman', duel: 'battle', calcul: 'math' };
+      const game = gameAliases[requestedGame] || requestedGame;
+      if (game) {
+        if (!GAME_LABELS[game]) {
+          await sock.sendMessage(from, {
+            text: `❌ Jeu inconnu. Choisis : ${Object.keys(GAME_LABELS).join(', ')}.`,
+          });
+          return;
+        }
+        await sock.sendMessage(from, { text: await formatGameLeaderboard(game) });
+        return;
+      }
+
       if (!checkGroup(sock, from, isGroup)) return;
       const stats = getGroupStats(from);
       if (!stats || !stats.members || Object.keys(stats.members).length === 0) {
